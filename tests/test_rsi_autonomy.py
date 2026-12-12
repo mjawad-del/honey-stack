@@ -70,9 +70,19 @@ assert os.path.exists(saved["repair_actions"][0]["backup"])
 # Verified guard proposals activate automatically; unstructured diagnoses do not.
 b = curate.new_bullet("committing", "ask first", "global", "preference", "observed", 3, [], "active")
 curate.save([b])
-g = {"id": "g-test", "bullet": b["id"], "regex": r"^git commit", "unless_prompt": "commit",
+for i in (1, 2):
+    key = f"claude-violation-{i}"
+    cmd = dict(e="tool", cmd="git commit -m fixture", command_kind="shell")
+    correction = dict(e="prompt", origin="user", q="Ask first")
+    store.write_jsonl(paths.path("events", "fixture", key + ".jsonl"), [cmd, correction])
+    label = dict(id=b["id"], label="violated", evidence=["s1", "s2"])
+    curate.apply_reflection({"bullet_labels": [label]}, key, {"s1": cmd, "s2": correction},
+                            {"agent": "claude", "injected_ids": [b["id"]]})
+store.write_jsonl(paths.path("events", "fixture", "claude-control.jsonl"), [dict(e="tool", cmd="git status")])
+b = curate.get(b["id"])
+g = {"id": "g-test", "bullet": b["id"], "version": curate.evidence_version(b), "regex": r"^git commit", "unless_prompt": "commit",
      "message": "ask before commit", "action": "block", "status": "proposed",
-     "verify": {"replay_hits": 1, "replay_n": 1, "fp": 0, "fp_n": 10}}
+     "verify": {"replay_hits": 2, "replay_n": 2, "fp": 0, "fp_n": 1}}
 guards.save([g])
 gp = review.add(3, "guard", "guard", "violated", "activate", [], "autonomous guard")
 gp["guard"] = g["id"]

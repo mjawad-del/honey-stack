@@ -36,14 +36,27 @@ def all_proposals() -> list:
     return rows
 
 
-def pending() -> list:
-    return [p for p in all_proposals() if p.get("status") == "pending"]
+def pending(proposals=None) -> list:
+    return [p for p in (all_proposals() if proposals is None else proposals) if p.get("status") == "pending"]
 
 
-def remote_block_reason(proposal: dict) -> str:
+def parent_index(proposals: list) -> dict:
+    """Build once per queue snapshot. Never cache links across reconciliation or user changes."""
+    parents = {}
+    for row in proposals:
+        child = row.get("child")
+        if isinstance(child, str) and child:
+            parents.setdefault(child, []).append(row)
+    return parents
+
+
+def remote_block_reason(proposal: dict, parents=None) -> str:
     """A linked issue closure or unreadable state cannot authorize automatic work."""
-    parents = [p for p in all_proposals() if p.get('child') == proposal.get('id')]
-    for item in [proposal, *parents]:
+    if parents is None:
+        parents = parent_index(all_proposals())
+    for item in [proposal, *parents.get(proposal.get("id"), [])]:
+        if item.get("status") in ("skipped", "never"):
+            return "the proposal or a linked source was declined"
         issue = item.get('github_issue') or {}
         if issue.get('remote_state') == 'closed':
             return 'published suggestion issue is closed'
@@ -52,20 +65,28 @@ def remote_block_reason(proposal: dict) -> str:
     return ''
 
 
-def add(tier: int, kind: str, title: str, rationale: str, fix: str, evidence: list, fingerprint: str) -> dict:
+def add(tier: int, kind: str, title: str, rationale: str, fix: str, evidence: list, fingerprint: str, *, proposals=None) -> dict:
     """Queue a proposal unless the same finding is already queued, skipped or refused."""
     fp = hashlib.sha1(fingerprint.encode()).hexdigest()[:12]
-    for p in all_proposals():
+    rows = all_proposals() if proposals is None else proposals
+    for p in rows:
         if p.get("fp") == fp and p.get("status") != "applied":
             return p
-    pid = "p-" + time.strftime("%Y%m%d") + "-" + fp[:6]
+    base = "p-" + time.strftime("%Y%m%d") + "-" + fp[:6]
+    existing = {row["id"] for row in rows}
+    pid, suffix = base, 1
+    while pid in existing:
+        suffix += 1
+        pid = f"{base}-{suffix}"
     p = {"id": pid, "fp": fp, "tier": tier, "type": kind, "status": "pending", "title": title[:100],
          "rationale": rationale[:400], "fix": fix[:400], "evidence": evidence[:5], "created": text.now(), "decided": None, "note": ""}
-    store.write_json(os.path.join(_dir(), pid + ".json"), p)
+    store.write_json(os.path.join(_dir(), pid + ".json"), p, create_only=True)
+    if proposals is not None:
+        proposals.append(p)
     return p
 
 
-def decide(pid: str, action: str, note: str = "") -> dict:
+def decide(pid: str, action: str, note: str = "", *, source="human") -> dict:
     fp = os.path.join(_dir(), pid + ".json")
     p = store.read_json(fp)
     if not p:
@@ -73,7 +94,7 @@ def decide(pid: str, action: str, note: str = "") -> dict:
     status = {"apply": "applied", "edit": "applied", "skip": "skipped", "never": "never"}.get(action)
     if not status:
         raise SystemExit("action must be apply|edit|skip|never")
-    p.update(status=status, decided=text.now(), note=text.redact(note, 400))
+    p.update(status=status, decided=text.now(), decision_source=source, note=text.redact(note, 400))
     store.write_json(fp, p)
     if status == "never":
         store.append_jsonl(paths.path("never.jsonl"), {"ts": text.now(), "id": pid, "text": p["title"]})

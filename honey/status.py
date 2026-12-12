@@ -1,10 +1,32 @@
 """Offline views of a single session and its saved Delusional overlay."""
 import argparse
 import json
+import os
+import subprocess
 import sys
 
 from honey import __version__, health, local, modes, paths, scope
 from honey.rsi import review, store
+
+
+def _workspace_run(state, actions):
+    from honey import checkpoints, run_checks, runbook, scheduler
+    cwd = checkpoints._canonical(os.getcwd())
+    task = state.get('task')
+    if task and checkpoints._canonical(task['cwd']) != cwd:
+        return None
+    run = runbook.read(cwd)
+    if not run:
+        return None
+    run_checks.refresh(run, cwd)
+    nxt = scheduler.next_action(run)
+    if run['state'] in ('active', 'paused'):
+        actions.insert(0, 'Workspace run · ' + scheduler.describe(nxt))
+    return dict(run_id=run['run_id'], revision=run['revision'], goal=run['goal'], state=run['state'],
+                outstanding=[dict(scheduler.summary(s), state=s['state'],
+                                  reason=s['reason'] or nxt['blocked'].get(s['id'], ''),
+                                  owner=s.get('owner')) for s in run['steps'] if s['state'] != 'passed'],
+                next=nxt)
 
 
 def report(agent, sid, *, state=None):
@@ -73,13 +95,20 @@ def report(agent, sid, *, state=None):
     if type(saved) is not bool or type(auto_saved) is not bool or ('mode' in state and state['mode'] not in modes.MODES):
         condition = 'invalid'
         actions.append('Inspect invalid saved mode settings for this session.')
+    run = None
+    # The startup hook supplies its state. Keep file hashing confined to the explicit CLI.
+    if supplied is None and condition != 'invalid':
+        try:
+            run = _workspace_run(state, actions)
+        except (OSError, ValueError, RecursionError, subprocess.SubprocessError):
+            actions.append('Could not validate this workspace run. Inspect honey run status.')
     if condition == 'invalid':
         observed['healthy'] = False
     return {'version': __version__, 'agent': agent, 'session_id': sid, 'session_state': condition,
             'installed_versions': observed['installed_versions'], 'health': observed, 'task': view, 'missing_checks': missing,
             'mode': modes.selected(state, modes.configured_mode(config)), 'delusional': saved is True,
             'delusional_auto': auto_saved is True and saved is not True,
-            'pending_proposals': pending, 'next_actions': actions}
+            'pending_proposals': pending, 'next_actions': actions, 'run': run}
 
 
 def format_status(result):
@@ -96,6 +125,14 @@ def format_status(result):
         lines.extend('  Constraint: ' + value for value in task['constraints'])
         checks = ', '.join(row['name'] + ': ' + row['status'] for row in task['check_status'])
         lines.append('  Checks: ' + (checks or 'none required'))
+    run = result.get('run')
+    if run:
+        lines.append(f"Run {run['state']} · revision {run['revision']} · {run['goal']}")
+        for item in run['outstanding']:
+            owner = ' · ' + item['owner'] if item['owner'] else ''
+            lines.append(f"  {item['step']} · {item['state']}{owner} · {item['title']}")
+            if item['reason']:
+                lines.append('    ' + item['reason'])
     for label, values in observed['routing'].items():
         if values:
             lines.append(label.replace('_', ' ').capitalize() + ': ' + ', '.join(values))

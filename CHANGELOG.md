@@ -10,6 +10,17 @@ Successful main CI automatically versions and publishes releases. Manual release
 
 ## [Unreleased]
 
+### Added
+- Local runs with dependency-aware worker assignments, handoff, current evidence, integration checks and PR reconciliation.
+- Workspace-specific check suggestions, recovery feedback, shadow evaluation and matched first-handoff reports.
+- Read-only learning scope audit and measured regression, correction and control checks.
+
+### Fixed
+- Preserve goals across interruptions and prevent competing resumes, late tool results and shared worker edits from reviving stale proof.
+- Scope learning and instruction delivery by project, host and revision. Recheck skill demand, budgets and proposal decisions before applying or publishing.
+- Require the intended PR target, exact head and complete current CI attempt for automatic delivery.
+- Reject misspelled test selections and withdraw evidence when verified files become unreadable.
+
 ## [2.3.0] - 2026-12-10
 
 ### Changed

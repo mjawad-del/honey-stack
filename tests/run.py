@@ -131,8 +131,16 @@ def main():
 
     tests = sorted(glob.glob(os.path.join(here, "test_*.py")))
     if a.names:
-        tests = [t for t in tests if any(os.path.basename(t).startswith(f"test_{n.removeprefix('test_').removesuffix('.py')}")
-                                         for n in a.names)]
+        selected = set()
+        for name in a.names:
+            prefix = "test_" + name.removeprefix("test_").removesuffix(".py")
+            matches = [t for t in tests if os.path.basename(t).startswith(prefix)]
+            if not matches or prefix == "test_":
+                ap.error(f"no tests match {name!r}")
+            selected.update(matches)
+        tests = sorted(selected)
+    if not tests:
+        ap.error("no tests found")
     if a.changed:
         files = changed_files(a.changed)
         picked = affected(tests, files) if files is not None else None

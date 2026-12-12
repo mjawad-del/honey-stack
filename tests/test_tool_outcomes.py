@@ -117,6 +117,36 @@ class CodexTranscript(unittest.TestCase):
         self.finish('exec-5', 0)
         self.assertIsNotNone(self.gap('Fixed. Checks run: unittest pass.'))
 
+    def test_delayed_post_without_start_cannot_supersede_a_newer_failure(self):
+        self.begin_code()
+        shell = dict(tool_name='Bash', tool_input={'command': 'python -m unittest'})
+        self.event('PostToolUse', tool_use_id='early', tool_response='OK', **shell)
+        self.event('PreToolUse', tool_use_id='new', **shell)
+        self.event('PostToolUseFailure', tool_use_id='new', error='failed', **shell)
+        self.finish('early', 0)
+        self.assertIsNotNone(self.gap('Fixed. Checks run: unittest pass.'))
+        self.assertFalse(self.state()['task']['evidence'])
+
+    def test_post_only_rerun_revokes_proof_while_the_transcript_is_pending(self):
+        self.begin_code()
+        shell = dict(tool_name='Bash', tool_input={'command': 'python -m unittest'})
+        self.event('PostToolUse', tool_use_id='early', tool_response={'exit_code': 0}, **shell)
+        self.assertTrue(self.state()['task']['evidence'])
+        self.event('PostToolUse', tool_use_id='new', tool_response='unconfirmed', **shell)
+        self.assertFalse(self.state()['task']['evidence'])
+
+    def test_edit_is_seen_even_when_an_unrelated_transcript_result_is_delayed(self):
+        self.begin_code()
+        shell = dict(tool_name='Bash', tool_input={'command': 'python -m unittest'})
+        self.event('PostToolUse', tool_use_id='early', tool_response={'exit_code': 0}, **shell)
+        self.run_check('read', cmd='cat app.py')
+        self.event('PostToolUse', tool_name='Edit', tool_input={'file_path': 'app.py'}, tool_use_id='edit-2')
+        self.assertFalse(self.state()['task']['evidence'])
+        self.run_check('new')
+        self.finish('new', 0)
+        self.finish('read', 0)
+        self.assertIsNone(self.gap('Fixed. Checks run: unittest pass.'))
+
     def test_skill_read_through_shell_is_counted(self):
         self.event('UserPromptSubmit', prompt='verify the parser')
         self.finish('exec-6', 0)

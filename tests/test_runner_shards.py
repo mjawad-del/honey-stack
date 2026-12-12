@@ -47,6 +47,14 @@ class RunnerShards(unittest.TestCase):
                 self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
                 self.assertNotIn('all passed', result.stdout)
 
+    def test_a_misspelled_selection_cannot_supply_green_evidence(self):
+        for names in (('misspelled',), ('first', 'misspelled')):
+            result = self.run_cli(*names)
+            self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+            self.assertIn('misspelled', result.stderr)
+            self.assertNotIn('all passed', result.stdout)
+        self.assertEqual(self.labels(self.run_cli('fir', 'test_second.py')), {'test_first.py', 'test_second.py'})
+
     def test_failing_unit_fails_its_shard(self):
         (self.root / 'test_first.py').write_text('raise SystemExit(1)\n', encoding='utf-8')
         results = [self.run_cli('--shard', shard) for shard in ('1/2', '2/2')]

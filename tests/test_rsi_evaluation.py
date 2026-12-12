@@ -85,12 +85,25 @@ class Evaluation(unittest.TestCase):
                 patch.run_eval(self.root, '*', str(Path(self.root, 'out.json')))
         provider.assert_not_called()
 
+    def test_eval_process_releases_only_the_ledger_lock(self):
+        out = str(Path(self.root, 'result.json'))
+        def execute(command, **kwargs):
+            with store.lock(blocking=False) as available:
+                self.assertTrue(available)
+            with store.job_lock(blocking=False) as owner:
+                self.assertFalse(owner)
+            store.write_json(out, {'costUsd': 0, 'cases': [{'name': 'case', 'arms': {'with': [{'score': 1}]}}]})
+            return subprocess.CompletedProcess(command, 0, '', '')
+        with mock.object(patch.subprocess, 'run', side_effect=execute), store.job_lock():
+            self.assertEqual(patch.run_eval(self.root, '*', out), {'case': 1})
+
     def test_paid_timeout_retains_conservative_cost(self):
         with mock.object(patch.subprocess, 'run', side_effect=subprocess.TimeoutExpired('claude', 900)):
             with self.assertRaises(subprocess.TimeoutExpired):
                 patch.run_eval(self.root, '*', str(Path(self.root, 'out.json')))
         costs = store.read_jsonl(str(Path(self.root, 'costs.jsonl')))
         self.assertEqual(sum(c.get('usd') or 0 for c in costs), 0.35)
+        self.assertIn('duration_ms', costs[-1])
         self.assertFalse(costs[-1]['ok'])
 
 

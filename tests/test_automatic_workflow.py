@@ -5,6 +5,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import subprocess
 import sys
+import time
 import unittest
 from unittest.mock import patch
 
@@ -223,6 +224,21 @@ class AutomaticWorkflow(unittest.TestCase):
         self.assertEqual(len(scopes), 8)
         self.assertNotIn('retained-0', {row['session_id'] for row in scopes})
 
+    def test_active_transfer_survives_rollover_of_unrelated_boundary_saves(self):
+        from honey import automatic, dispatch
+        self.save_task()
+        self.event('UserPromptSubmit', sid='owner', prompt='Continue')
+        for index in range(automatic.MAX_SCOPES):
+            session = dict(session_id='other-' + str(index), cwd=str(self.project))
+            dispatch.handle('codex', dict(session, hook_event_name='UserPromptSubmit', prompt='Only inspect the code.'))
+            dispatch.handle('codex', dict(session, hook_event_name='Stop', last_assistant_message='Reviewed.'))
+        file, = (self.home / 'state/workflows').rglob('recovery.json')
+        scopes = json.loads(file.read_bytes())['scopes']
+        self.assertEqual(len(scopes), automatic.MAX_SCOPES)
+        self.assertIn('owner', {row['session_id'] for row in scopes})
+        self.event('Stop', sid='owner', last_assistant_message='Still working.')
+        self.assertNotIn('_save', self.state('owner')['automation']['errors'])
+
     def test_constraint_capture_ignores_quoted_examples_and_redacts_secrets(self):
         self.event('UserPromptSubmit', prompt='Fix the parser. Preserve the public API. '
                    'Example: "Never run tests."\n```\nDo not build anything.\n```\n'
@@ -317,6 +333,8 @@ class AutomaticWorkflow(unittest.TestCase):
         write = store.write_json
         def disk_full(path, *args, **kwargs):
             if str(path).endswith('codex-destination.json'):
+                # The previous owner can reach a boundary during the short commit window.
+                self.event('Stop', last_assistant_message='Original work still pending.')
                 raise OSError('disk full')
             return write(path, *args, **kwargs)
         with patch('honey.rsi.store.write_json', side_effect=disk_full):
@@ -412,6 +430,93 @@ class AutomaticWorkflow(unittest.TestCase):
         self.event('SessionStart', sid='third', source='startup')
         self.event('UserPromptSubmit', sid='third', prompt='Continue')
         self.assertEqual(self.state('third')['task']['request'], 'Fix the original parser.')
+
+    def test_parallel_resume_claims_have_a_single_owner_until_the_next_boundary(self):
+        self.save_task(request='Fix the original parser.')
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(lambda sid: self.event('UserPromptSubmit', sid=sid, prompt='Continue'), ('left', 'right')))
+        winners = [sid for sid in ('left', 'right') if self.state(sid)['task']['request'] == 'Fix the original parser.']
+        self.assertEqual(len(winners), 1)
+        self.assertNotIn('Saved unfinished task', self.event('SessionStart', sid='observer'))
+        self.event('Stop', sid=winners[0], last_assistant_message='Still working.')
+        self.assertIn('Saved unfinished task', self.event('SessionStart', sid='next'))
+        self.event('UserPromptSubmit', sid='next', prompt='Resume')
+        self.assertEqual(self.state('next')['task']['request'], 'Fix the original parser.')
+
+    def test_startup_hint_and_claim_select_the_same_single_eligible_source(self):
+        self.save_task(sid='active', request='Fix the active parser.')
+        self.event('UserPromptSubmit', sid='active', prompt='Continue')
+        self.save_task(sid='idle', request='Fix the idle parser.')
+        hint = self.event('SessionStart', sid='destination')
+        self.assertIn('Fix the idle parser.', hint)
+        self.event('UserPromptSubmit', sid='destination', prompt='Continue')
+        self.assertEqual(self.state('destination')['task']['request'], 'Fix the idle parser.')
+
+    def test_expiry_reclaims_abandoned_work_and_fences_older_results(self):
+        from honey import dispatch
+        self.save_task(request='Fix the original parser. Preserve the API.')
+        self.event('UserPromptSubmit', sid='stalled', prompt='Continue')
+        self.event('Stop', sid='source', last_assistant_message='An older stop arrived.')
+        self.assertIn('_save', self.state('source')['automation']['errors'])
+        payload = dict(hook_event_name='UserPromptSubmit', cwd=str(self.project), session_id='replacement',
+                       prompt='Continue')
+        with patch('honey.automatic.time.time', return_value=time.time() + 3600):
+            dispatch.handle('codex', payload)
+        self.assertEqual(self.state('replacement')['task']['constraints'], ['Preserve the API.'])
+        self.event('Stop', sid='replacement', last_assistant_message='Still working.')
+        file, = (self.home / 'state/workflows').rglob('recovery.json')
+        before = file.read_bytes()
+        self.event('PostToolUse', sid='stalled', tool_name='Bash', tool_input={'command': 'pytest'},
+                   tool_response={'exit_code': 0}, tool_use_id='late')
+        result = json.loads(self.cli('task', 'status', '--session', 'stalled'))
+        self.assertIn('recovery-ownership-lost', result['missing_checks'])
+        self.assertFalse(result['task']['evidence'])
+        self.cli('task', 'verify', '--session', 'stalled', '--check', 'verification', '--tool-call', 'late', code=2)
+        self.event('Stop', sid='stalled', last_assistant_message='Done.')
+        self.assertIn('_save', self.state('stalled')['automation']['errors'])
+        self.assertIn('recovery-ownership-lost', json.loads(self.cli('task', 'status', '--session', 'stalled'))['missing_checks'])
+        self.assertEqual(file.read_bytes(), before)
+
+    def test_destination_heartbeat_keeps_a_claim_alive_even_after_the_initial_window(self):
+        from honey import dispatch
+        self.save_task()
+        self.event('UserPromptSubmit', sid='owner', prompt='Continue')
+        with patch('honey.automatic.time.time', return_value=time.time() + 3600):
+            dispatch.handle('codex', dict(hook_event_name='PostToolUse', session_id='owner', cwd=str(self.project),
+                                          tool_name='Read', tool_input={'file_path': 'source.py'}))
+            dispatch.handle('codex', dict(hook_event_name='UserPromptSubmit', session_id='other', cwd=str(self.project),
+                                          prompt='Continue'))
+        self.assertEqual(self.state('other')['task']['request'], 'Continue')
+
+    def test_expired_owner_keeps_new_targets_and_constraints_without_carrying_proof(self):
+        from honey import dispatch
+        self.save_task()
+        self.event('UserPromptSubmit', sid='owner', prompt='Continue')
+        self.event('PostToolUse', sid='owner', tool_name='Edit', tool_input={'file_path': 'added.py'})
+        self.event('UserPromptSubmit', sid='owner', prompt='Also keep working. Preserve the public API.')
+        self.assertEqual(self.state('owner')['task']['request'], 'Fix the parser.')
+        with patch('honey.automatic.time.time', return_value=time.time() + 3600):
+            dispatch.handle('codex', dict(hook_event_name='UserPromptSubmit', session_id='other',
+                                          cwd=str(self.project), prompt='Continue'))
+        state = self.state('other')
+        self.assertEqual(state['task']['request'], 'Fix the parser.')
+        self.assertEqual(state['task']['constraints'], ['Preserve the public API.'])
+        self.assertEqual(state['task']['targets'], [os.path.normcase(self.project.resolve() / 'added.py')])
+        self.assertEqual(state['task']['evidence'], {})
+        self.assertEqual(state['automation']['generation'], 2)
+
+    def test_crash_between_claim_and_session_persistence_is_recoverable(self):
+        from honey import automatic, dispatch
+        self.save_task()
+        self.event('SessionStart', sid='crash')
+        ctx = dispatch.Ctx('codex', dict(hook_event_name='UserPromptSubmit', session_id='crash', cwd=str(self.project)))
+        automatic._recover(ctx, 'Continue')
+        self.assertEqual(ctx.state['task']['request'], 'Fix the parser.')
+        self.assertNotIn('Saved unfinished task', self.event('SessionStart', sid='other'))
+        with patch('honey.automatic.time.time', return_value=time.time() + 3600):
+            dispatch.handle('codex', dict(hook_event_name='UserPromptSubmit', session_id='other',
+                                          cwd=str(self.project), prompt='Resume'))
+        self.assertEqual(self.state('other')['task']['request'], 'Fix the parser.')
 
     def test_newer_active_source_scope_is_not_resumed_from_an_older_stop(self):
         self.save_task(request='Fix the original parser.')

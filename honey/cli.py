@@ -38,6 +38,7 @@ def main(argv: list) -> int:
   delusional on|off|auto|status                   Control its saved overlay
   task set|status|verify|run                      Declare scope and record evidence
   task checkpoint|checkpoints|resume|handoff      Save scope or prepare a handoff
+  run start|next|status|handoff                   Coordinate workspace steps and checks
   experiment compare FILE FILE [FILE ...]         Rank comparable acceptance reports
 
   install · uninstall · update · autoupdate · sync · doctor
@@ -90,5 +91,8 @@ def main(argv: list) -> int:
     if cmd == "task":
         from honey import tasks
         return tasks.main(rest)
+    if cmd == "run":
+        from honey import run
+        return run.main(rest)
     print(f"unknown command {cmd}", file=sys.stderr)
     return 2

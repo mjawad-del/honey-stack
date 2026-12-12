@@ -104,13 +104,16 @@ class ApplyValidation(unittest.TestCase):
         maintained = behavioral.snapshot(repo)
         digests = dict(maintained['cases'], prior=behavioral.case_digest(repo, 'prior'))
         digests['rsi-case'] = '0' * 64
+        digests['rsi-near'] = '1' * 64
         before = {name: 1 for name in digests}; before['rsi-case'] = 0
         after = {name: 1 for name in digests}
         return repo, git, {'id': 'p-patch', 'branch': 'rsi/test', 'patch_sha': commit,
                            'worktree': os.path.join(repo, 'absent'),
                            'eval': {'before': before, 'after': after, 'case': 'rsi-case',
+                                    'candidate': {'parent': git('rev-parse','HEAD'), 'tree': git('rev-parse', commit+'^{tree}')},
                                     'behavioral': maintained, 'case_sha256': digests,
-                                    'generated_cases': ['rsi-case']}}, commit
+                                    'generated_cases': ['rsi-case', 'rsi-near'],
+                                    'triggers': {'rsi-case': True, 'rsi-near': False}}}, commit
 
     def test_patch_evidence_before_merge(self):
         repo, git, p, commit = self.repo()

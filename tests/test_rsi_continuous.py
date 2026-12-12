@@ -357,7 +357,8 @@ class Continuous(unittest.TestCase):
                     improve.run()
                     autonomy.run()
         self.assertEqual(gen.call_count, 1)
-        self.assertEqual(gen.call_args.args, ('debug', 'upstream', 'Verify the reproduction before editing.'))
+        self.assertEqual(gen.call_args.args[:3], ('debug', 'upstream', 'Verify the reproduction before editing.'))
+        self.assertEqual(gen.call_args.args[3]['id'], p['id'])
         self.assertEqual(self.saved(p)['status'], 'pending')
 
     def test_upstream_and_diagnosis_share_one_daily_attempt(self):

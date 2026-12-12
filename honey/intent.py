@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import re
 
+from honey import recall
 from honey.rsi import curate, observe, text
 
 ASK_LOG_MAX = 10
@@ -33,9 +34,15 @@ TIGHT_SCOPE = re.compile(
 VERIFY_FOLLOWUP = re.compile(
     r"\b(?:tested|verified|sure|working as intended|make sure|actually work|all stages|really (?:done|fixed))\b", re.I)
 STATUS = re.compile(
-    r"\b(?:all|everything|every ?thing)\b[^.?!\n]{0,40}?\bi (?:asked|requested|wanted|said|mentioned)\b"
+    r"^\s*(?:what(?:\s+is|'s)\s+(?:the\s+)?(?:status|progress)|any\s+(?:updates?|progress)|status\??$|how\s+is\s+it\s+going)"
+    r"|\b(?:all|everything|every ?thing)\b[^.?!\n]{0,40}?\bi (?:asked|requested|wanted|said|mentioned)\b"
     r"|\bhave (?:these|those|the|all|my) (?:changes|things|fixes|items)\b[^.?!\n]{0,20}?\b(?:applied|done|implemented|made|in)\b",
     re.I)
+TIMING = re.compile(r"\s*(?:eta|how (?:much (?:longer|(?:more )?time)|long)(?: "
+                    r"(?:do (?:you|we) (?:still )?need|(?:is (?:still )?)?left|until (?:you(?:['’]re| are) )?done))?)"
+                    r"\s*[.!?]*\s*", re.I)
+CONTINUE = re.compile(r'^\s*(?:please\s+)?(?:continue|resume|carry on|keep going|go on|pick up where we left off|'
+                      r'(?:continue|resume) (?:the |our )?(?:previous task|work|task))\s*[.!?]?\s*$', re.I)
 
 _X = r"""(?P<t>["'`]?[\w./-]+(?:[ \t]+[\w./-]+){0,3}?["'`]?)"""
 _END = r"(?P<m>[^.?!;\n]{2,120})(?P<end>[.?!;\n]|$)"
@@ -60,20 +67,25 @@ def items(prompt: str) -> list:
     p = prompt or ""
     if len(p) > 1500 or PASTED.search(p):
         return []
-    found = [m.strip() for m in ITEM.findall(p)]
+    p = recall.prose(p)
+    visible = recall.mask_quotes(p)
+    found = [m[1].strip() for m in ITEM.finditer(p) if visible[m.start():m.start(1)].strip()]
     return found if 2 <= len(found) <= 9 and all(len(f) <= 160 for f in found) else []
 
 
 def question_only(prompt: str) -> bool:
-    return bool(QUESTION_ONLY.search((prompt or "")[:2000]))
+    return bool(QUESTION_ONLY.search(recall.action_text((prompt or "")[:2000])))
 
 
 def tight_scope(prompt: str) -> bool:
-    return bool(TIGHT_SCOPE.search((prompt or "")[:1200]))
+    return bool(TIGHT_SCOPE.search(recall.action_text((prompt or "")[:1200])))
 
 
 def status_check(prompt: str) -> bool:
-    return bool(STATUS.search((prompt or "")[:600]))
+    # "Implement everything I asked for" is an action even though it mentions the ask log.
+    from honey import tasks
+    visible = recall.action_text(prompt)
+    return bool(STATUS.search(visible[:600])) and not tasks.imperative(visible)
 
 
 def term(prompt: str):
@@ -84,8 +96,10 @@ def term(prompt: str):
     p = prompt or ""
     if len(p) > TERM_MAX_PROMPT or PASTED.search(p) or "```" in p:
         return None
+    p = recall.prose(p)
+    visible = recall.mask_quotes(p)
     for rx in (TERM_MEAN, TERM_TOLD):
-        m = rx.search(p)
+        m = next((hit for hit in rx.finditer(p) if visible[hit.start()].strip()), None)
         if not m or m.group("end") == "?":
             continue
         t = m.group("t").strip("\"'` ").strip()
@@ -132,6 +146,9 @@ def on_prompt(ctx, prompt: str, sig: list) -> list:
         out.append(f"honey verify: the previous edit turn ended without observed passing evidence for {ev_gap}. "
                    "Run the check now and report its actual output before claiming done.")
     st["ask_items"] = 0
+    if TIMING.fullmatch(recall.action_text(prompt)):
+        observe.record(ctx, "intent", kind="timing")
+        return out
     if status_check(prompt):
         log = ledger(st)
         observe.record(ctx, "intent", kind="status", n=len(st.get("asks") or []))

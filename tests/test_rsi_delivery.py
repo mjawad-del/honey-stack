@@ -12,6 +12,33 @@ from honey import paths
 from honey.rsi import publish, store
 
 
+def checks():
+    names = ['test (ubuntu-24.04, 3.9)', 'test (ubuntu-24.04, 3.12)',
+             'test (windows-latest, 3.12, 1/2)', 'test (windows-latest, 3.12, 2/2)', 'Honey PR tests']
+    return [dict(name=name, workflowName='ci', status='COMPLETED', conclusion='SUCCESS',
+                 detailsUrl=f'https://github.com/example/honey/actions/runs/41/job/{i}')
+            for i, name in enumerate(names, 1)]
+
+
+def github(info, **overrides):
+    """One complete PR run and the jobs from its latest attempt."""
+    run = dict(id=41, run_attempt=2, head_sha=info['headRefOid'], event='pull_request',
+               path='.github/workflows/ci.yml', status='completed', conclusion='success',
+               pull_requests=[{'number': 1}])
+    jobs = [dict(id=i, name=c['name'], status='completed', conclusion='success',
+                 html_url=c['detailsUrl'], run_id=41, run_attempt=2) for i, c in enumerate(checks(), 1)]
+    def gh(*args):
+        if args[0] == 'pr':
+            return json.dumps(info)
+        if args[0] == 'api' and '/workflows/ci.yml/runs?' in args[1]:
+            return json.dumps({'workflow_runs': [dict(run, **overrides.get('run', {}))]})
+        if args[:1] == ('api',) and args[1].startswith('repos/example/honey/actions/runs/41/attempts/2/jobs?'):
+            rows = overrides.get('jobs', jobs)
+            return json.dumps({'total_count': len(rows), 'jobs': rows})
+        raise AssertionError(args)
+    return gh
+
+
 class AutoDelivery(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)
@@ -22,10 +49,55 @@ class AutoDelivery(unittest.TestCase):
                   'source_sha':'a'*40,'repository':'example/honey',
                   'base_sha':'c'*40,'url':'https://github.com/example/honey/pull/1'}}
         self.settings = {'enabled':True,'auto_merge':True,'repository':'example/honey','base':'main'}
+        store.write_json(paths.path('config.json'), {'rsi': {'publish': self.settings}})
+        publish.save(self.p)
+        origin = patch.object(publish, 'repository', return_value='example/honey')
+        origin.start()
+        self.addCleanup(origin.stop)
         self.info = {'state':'OPEN','headRefOid':'b'*40,'baseRefOid':'c'*40,'isDraft':False,
             'mergeable':'MERGEABLE','mergeStateStatus':'CLEAN','reviewDecision':'APPROVED',
-            'statusCheckRollup':[{'name':f'test ({osname}, {version})','status':'COMPLETED','conclusion':'SUCCESS'}
-                for osname, version in (('ubuntu-24.04','3.9'),('ubuntu-24.04','3.12'),('windows-latest','3.12'))]}
+            'baseRefName':'main','isCrossRepository':False,'statusCheckRollup':checks()}
+
+    def test_only_the_complete_latest_workflow_attempt_can_merge(self):
+        from honey.rsi import delivery
+        for change in ({'jobs':[]}, {'run':{'head_sha':'e'*40}}, {'run':{'event':'push'}},
+                       {'run':{'status':'in_progress'}}, {'run':{'path':'.github/workflows/unrelated.yml'}},
+                       {'run':{'pull_requests':[{'number': 99}]}}, {'run':{'conclusion':'skipped'}}):
+            with self.subTest(change=change), patch.object(publish, 'gh', side_effect=github(self.info, **change)), \
+                 patch('honey.rsi.patch._validate_eval'), patch.object(publish, 'git') as git:
+                self.assertEqual(delivery.merge(self.p, self.settings)['state'], 'waiting_checks')
+                git.assert_not_called()
+
+    def test_empty_github_pr_index_requires_matching_branch_and_job_urls(self):
+        from honey.rsi import delivery
+        publication = dict(self.p['publication'], branch='topic')
+        for branch, expected in (('topic', True), ('other', False)):
+            run = dict(pull_requests=[], head_branch=branch)
+            with patch.object(publish, 'gh', side_effect=github(self.info, run=run)):
+                self.assertEqual(delivery._current_attempt(publication, checks()), expected)
+                old = checks()
+                old[1]['detailsUrl'] = old[1]['detailsUrl'].replace('runs/41', 'runs/40')
+                self.assertFalse(delivery._current_attempt(publication, old))
+
+    def test_gate_tracks_actual_workflow_matrix(self):
+        from honey.rsi import delivery
+        workflow = Path(REPO, '.github/workflows/ci.yml').read_text(encoding='utf-8')
+        line = next(line for line in workflow.splitlines() if 'include:' in line and 'fromJSON' in line)
+        matrix = json.loads(line.split("&& '", 1)[1].split("' ||", 1)[0])
+        names = {'test (' + ', '.join(row.values()) + ')' for row in matrix}
+        self.assertEqual(delivery.REQUIRED, names | {'Honey PR tests'})
+        self.assertIn('name: Honey PR tests', workflow)
+        self.assertIn('needs.test.result', workflow)
+
+    def test_incomplete_rollup_does_not_satisfy_delivery(self):
+        from honey.rsi import delivery
+        for rollup in (checks()[:1], checks()[:-1], checks()[1:], checks() + checks()[:1],
+                       [dict(c, workflowName='other') for c in checks()]):
+            info = dict(self.info, statusCheckRollup=rollup)
+            with self.subTest(rows=len(rollup)), patch.object(publish, 'gh', side_effect=github(info)), \
+                 patch('honey.rsi.patch._validate_eval'), patch.object(publish, 'git') as git:
+                self.assertEqual(delivery.merge(self.p, self.settings)['state'], 'waiting_checks')
+                git.assert_not_called()
 
     def test_merge_waits_for_all_ci_then_uses_exact_head(self):
         from honey.rsi import delivery
@@ -56,13 +128,37 @@ class AutoDelivery(unittest.TestCase):
                 self.assertEqual(args[1:],('e'*40,'-p','c'*40,'-p','b'*40))
                 return 'd'*40
             return ''
-        with patch.object(publish,'gh',return_value=json.dumps(self.info)),patch('honey.rsi.patch._validate_eval'),patch.object(publish,'git',side_effect=git) as commands:
+        with patch.object(publish,'gh',side_effect=github(self.info)),patch('honey.rsi.patch._validate_eval'),patch.object(publish,'git',side_effect=git) as commands:
             self.assertEqual(delivery.merge(self.p,self.settings),{'state':'merged','sha':'d'*40})
             self.assertEqual(commands.call_args.args,('push','origin','d'*40+':refs/heads/main'))
 
+    def test_revocation_during_remote_work_cannot_push_or_overwrite_an_edit(self):
+        from honey.rsi import delivery
+        def git(*args, **kwargs):
+            if args[0] == 'rev-list':
+                return ' '.join(['b'*40, 'c'*40])
+            if args[0] == 'commit-tree':
+                revoke()
+            return 'd'*40
+        for change in ('config', 'proposal'):
+            def revoke():
+                if change == 'config':
+                    store.write_json(paths.path('config.json'), {})
+                else:
+                    publish.save(dict(self.p, status='never'))
+            store.write_json(paths.path('config.json'), {'rsi': {'publish': self.settings}})
+            publish.save(self.p)
+            with self.subTest(change=change), patch.object(publish,'gh',side_effect=github(self.info)), \
+                 patch('honey.rsi.patch._validate_eval'), patch.object(publish, 'git', side_effect=git) as commands:
+                result = delivery.run(self.settings)
+                self.assertFalse(any(c.args[0]=='push' for c in commands.call_args_list))
+                self.assertEqual(len(result['blocked']), 1)
+                self.assertEqual(store.read_json(paths.path('proposals','p-test.json'))['status'],
+                                 'never' if change=='proposal' else 'applied')
+
     def test_changed_head_base_failed_ci_and_review_block_merge(self):
         from honey.rsi import delivery
-        cases=[{'headRefOid':'e'*40},{'baseRefOid':'e'*40},{'reviewDecision':'CHANGES_REQUESTED'},
+        cases=[{'headRefOid':'e'*40},{'baseRefOid':'e'*40},{'baseRefName':'other'}, {'isCrossRepository':True}, {'reviewDecision':'CHANGES_REQUESTED'},
                {'state':'CLOSED'},{'isDraft':True}]
         for update in cases:
             with self.subTest(update=update),patch.object(publish,'gh',return_value=json.dumps(dict(self.info,**update))) as gh,patch('honey.rsi.patch._validate_eval'):
@@ -149,7 +245,10 @@ class Installation(unittest.TestCase):
         self.released=git('rev-parse','HEAD');git('push','origin','main','--tags')
         self.git('fetch','origin','main','--tags')
         self.p={'id':'p-test','patch_sha':self.private,'application':{'merged_sha':self.private},'delivery':{'sha':self.merged}}
-        self.settings={'repository':'example/honey','base':'main'}
+        self.settings={'repository':'example/honey','base':'main','enabled':True,'auto_merge':True}
+        store.write_json(paths.path('config.json'), {'rsi': {'publish': self.settings}})
+        publish.save(self.p)
+        patch.object(publish, 'repository', return_value='example/honey').start()
         patch.object(publish,'gh',return_value=json.dumps({'tagName':'v1.1.0','isDraft':False,'isPrerelease':False})).start()
         self.sync=patch('honey.install.sync',side_effect=self.install).start()
 
@@ -171,6 +270,21 @@ class Installation(unittest.TestCase):
         self.assertEqual(self.git('show','rsi/applied-backup-p-test:private-evaluation'),'private')
         self.assertFalse((self.root/'private-evaluation').exists())
         self.sync.assert_called_once()
+
+    def test_verified_previous_install_is_reconciled_without_a_second_sync(self):
+        from honey.rsi import delivery
+        first = delivery.install_release(self.p, self.settings)
+        store.write_json(paths.path('synced.json'), {'head': self.released, 'source_repo': str(self.root)})
+        self.assertEqual(delivery.install_release(self.p, self.settings), first)
+        self.sync.assert_called_once()
+
+    def test_revoked_install_cannot_change_the_checkout(self):
+        from honey.rsi import delivery
+        store.write_json(paths.path('config.json'), {})
+        with self.assertRaises(publish.ChangedInputs):
+            delivery.install_release(self.p, self.settings)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), self.private)
+        self.sync.assert_not_called()
 
     def test_local_work_is_preserved_and_install_waits(self):
         from honey.rsi import delivery
@@ -236,9 +350,10 @@ class Installation(unittest.TestCase):
             'repository':'example/honey','url':'https://github.com/example/honey/pull/1'}}
         info={'state':'OPEN','headRefOid':self.merged,'baseRefOid':base,'isDraft':False,
             'mergeable':'MERGEABLE','mergeStateStatus':'CLEAN','reviewDecision':'APPROVED',
-            'statusCheckRollup':[{'name':'test (ubuntu-24.04, 3.12)','status':'COMPLETED','conclusion':'SUCCESS'}]}
+            'baseRefName':'main','isCrossRepository':False,'statusCheckRollup':checks()}
         # GitHub read was at base; remote has since advanced to the release.
-        with patch.object(publish,'gh',return_value=json.dumps(info)),patch('honey.rsi.patch._validate_eval'):
+        publish.save(proposal)
+        with patch.object(publish,'gh',side_effect=github(info)),patch('honey.rsi.patch._validate_eval'):
             with self.assertRaises(RuntimeError):delivery.merge(proposal,self.settings)
         remote=self.git('ls-remote','origin','refs/heads/main').split()[0]
         self.assertEqual(remote,self.released)
@@ -253,9 +368,12 @@ class Installation(unittest.TestCase):
             'repository':'example/honey','url':'https://github.com/example/honey/pull/1'}}
         info={'state':'OPEN','headRefOid':self.merged,'baseRefOid':base,'isDraft':False,
             'mergeable':'MERGEABLE','mergeStateStatus':'CLEAN','reviewDecision':'APPROVED',
-            'statusCheckRollup':[{'name':'test (ubuntu-24.04, 3.12)','status':'COMPLETED','conclusion':'SUCCESS'}]}
-        with patch.object(publish,'gh',return_value=json.dumps(info)),patch('honey.rsi.patch._validate_eval'):
-            result=delivery.merge(proposal,dict(self.settings,base='test-base'))
+            'baseRefName':'test-base','isCrossRepository':False,'statusCheckRollup':checks()}
+        settings = dict(self.settings, base='test-base')
+        store.write_json(paths.path('config.json'), {'rsi': {'publish': settings}})
+        publish.save(proposal)
+        with patch.object(publish,'gh',side_effect=github(info)),patch('honey.rsi.patch._validate_eval'):
+            result=delivery.merge(proposal,settings)
         self.assertEqual(self.git('ls-remote','origin','refs/heads/test-base').split()[0],result['sha'])
         self.assertEqual(self.git('rev-parse',result['sha']+'^{tree}'),self.git('rev-parse',self.merged+'^{tree}'))
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -62,8 +63,74 @@ def _remote_branch(name: str) -> bool:
     return _run(["git", "ls-remote", "--exit-code", "--heads", "origin", name]).returncode == 0
 
 
+def remote_head(name):
+    """Inspect the exact remote ref. A local tracking ref may have outlived the branch."""
+    ref = "refs/heads/" + name
+    result = _run(["git", "ls-remote", "--heads", "origin", ref], timeout=45)
+    if result.returncode:
+        raise ValueError("remote branch lookup failed")
+    if not result.stdout:
+        return None
+    fields = result.stdout.strip().split()
+    if len(fields) != 2 or fields[1] != ref or not re.fullmatch(r"[a-f0-9]{40}", fields[0]):
+        raise ValueError("ambiguous remote branch")
+    return fields[0]
+
+
 def _is_path(word: str) -> bool:
     return os.path.lexists(word) or bool(_git("ls-files", "--", word))  # tracked-but-deleted files count
+
+
+def _read_gh(*args):
+    result = _run([*_gh(), *args], timeout=45)
+    if result.returncode:
+        raise ValueError("GitHub lookup failed. Verify the destination before retrying.")
+    return json.loads(result.stdout)
+
+
+def repository():
+    """Pin gh and the push to one destination, including when an upstream is configured."""
+    info = _read_gh("repo", "view", "--json", "url")
+    url = info.get("url") if isinstance(info, dict) else None
+    if not isinstance(url, str) or not re.fullmatch(r"https://[\w.-]+/[\w.-]+/[\w.-]+", url):
+        raise ValueError("cannot identify the pull request repository")
+    _check_origin(url)
+    return url
+
+
+def _check_origin(url):
+    remote = _git("remote", "get-url", "--all", "origin")
+    pushes = _git("remote", "get-url", "--push", "--all", "origin").splitlines()
+    if not remote or "\n" in remote or len(pushes) != 1:
+        raise ValueError("expected one push destination on origin")
+    for source in {remote, pushes[0]}:
+        if os.path.isdir(source) and remote == pushes[0]:
+            source = _git("-C", source, "remote", "get-url", "origin")
+        dest = re.sub(r"^(?:https://|ssh://git@|git@)", "", source).replace(":", "/", 1)
+        if dest.rstrip("/").removesuffix(".git").lower() != url[8:].lower():
+            raise ValueError("GitHub repository does not match origin")
+
+
+def open_pr(repo, branch, base, draft, head=None):
+    """Only a successful empty list establishes absence. Never infer it from an error."""
+    rows = _read_gh("pr", "list", "--repo", repo, "--head", branch, "--state", "open",
+                    "--json", "url,state,baseRefName,headRefName,headRefOid,isDraft,isCrossRepository")
+    if not isinstance(rows, list) or len(rows) > 1 or (rows and not isinstance(rows[0], dict)):
+        raise ValueError("invalid or ambiguous pull request lookup")
+    if not rows:
+        return None
+    pr = rows[0]
+    if (pr.get("state") != "OPEN" or pr.get("isCrossRepository") is not False or
+            not re.fullmatch(re.escape(repo) + r"/pull/[1-9]\d*", str(pr.get("url")), re.I)):
+        raise ValueError("expected an open pull request in the origin repository")
+    if pr.get("baseRefName") != base:
+        raise ValueError(f"PR base mismatch: requested {base}, found {pr.get('baseRefName')}")
+    if (pr.get("headRefName") != branch or not re.fullmatch(r"[0-9a-f]{40}", str(pr.get("headRefOid")))
+            or (head is not None and pr.get("headRefOid") != head)):
+        raise ValueError("PR head does not match the requested branch and revision")
+    if pr.get("isDraft") is not draft:
+        raise ValueError("PR draft status does not match the request")
+    return pr
 
 
 def _split_target(words: list):
@@ -85,7 +152,7 @@ def _split_target(words: list):
     return target, paths, None
 
 
-def main(argv: list) -> int:
+def main(argv: list, *, before_write=None) -> int:
     p = argparse.ArgumentParser(prog="honey ship", usage=USAGE, description=__doc__)
     p.add_argument("-m", "--message", help="commit subject, also the PR title by default; omit to ship existing commits")
     p.add_argument("--body", help="commit body")
@@ -114,11 +181,26 @@ def main(argv: list) -> int:
     default = _default_branch()
     if branch == default and not a.allow_default:
         return _fail(f"on the default branch {default!r}; create a branch first or pass --allow-default", 2)
+    base = a.base or default
+    if a.pr and (base == branch or base.startswith('-') or
+                 _run(["git", "check-ref-format", "refs/heads/" + base]).returncode):
+        return _fail("expected a valid PR base different from the source branch", 2)
+    initial = _git("rev-parse", "HEAD")
 
     if a.check:
         r = subprocess.run(a.check, shell=True)
         if r.returncode != 0:
             return _fail(f"check failed (exit {r.returncode}); nothing committed")
+    if a.pr:
+        try:
+            repo = repository()
+            before = open_pr(repo, branch, base, a.draft)
+            if not remote_head(base):
+                return _fail("PR base is missing on origin. Check the destination before retrying.")
+        except (ValueError, OSError, subprocess.SubprocessError) as exc:
+            return _fail(str(exc))
+    if _git("branch", "--show-current") != branch or _git("rev-parse", "HEAD") != initial:
+        return _fail("branch or revision changed during preflight")
     if not a.message:
         # No subject: ship commits that already exist, never guess a message for uncommitted work.
         if a.paths or _run(["git", "diff", "--cached", "--quiet"]).returncode != 0:
@@ -142,30 +224,37 @@ def main(argv: list) -> int:
             return _fail("commit failed (a hook may have rejected it); nothing pushed\n" + (r.stdout + r.stderr).strip())
         print(f"committed {_git('rev-parse', '--short', 'HEAD')} {a.message.strip()}", flush=True)
 
-    # Look up an existing PR while the push runs: the two network calls overlap.
-    view = subprocess.Popen([*_gh(), "pr", "view", "--json", "url,state"], stdout=subprocess.PIPE,
-                            stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace") if a.pr else None
-    upstream = _git("rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}")
-    if upstream.split("/", 1)[-1] != branch:  # none yet, or a branch cut from origin/main still tracking it
-        upstream = ""
-    push = _run(["git", "push", "-q"] if upstream else ["git", "push", "-q", "-u", "origin", "HEAD"])
+    head = _git("rev-parse", "HEAD")
+    if not head or (not a.message and head != initial) or _git("branch", "--show-current") != branch:
+        return _fail("branch changed before push")
+    try:
+        if a.pr:
+            _check_origin(repo)
+        if before_write:
+            before_write(repo, branch, head)
+        # A concurrent branch update must never substitute a different revision for this commit.
+        push = _run(["git", "push", "-q", "origin", f"{head}:refs/heads/{branch}"], timeout=120)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return _fail(str(exc))
     if push.returncode != 0:
-        if view:
-            view.kill()
         err = push.stderr.strip()
         if "rejected" in err or "non-fast-forward" in err or "fetch first" in err:
             return _fail("push rejected: the remote moved. Fetch, integrate and rerun checks; never force.\n" + err)
         return _fail("push failed\n" + err)
-    print(f"pushed {branch} -> {upstream or 'origin/' + branch}")
-
-    if not view:
+    print(f"pushed {branch} -> origin/{branch}")
+    if _git("branch", "--show-current") != branch or _git("rev-parse", "HEAD") != head:
+        return _fail("local branch changed during push. Inspect the published commit before retrying.")
+    if _run(["git", "branch", "--set-upstream-to=origin/" + branch, "--", branch]).returncode:
+        return _fail("commit pushed but tracking branch could not be configured")
+    if not a.pr:
         return 0
-    out, _ = view.communicate()
     try:
-        existing = json.loads(out) if view.returncode == 0 and out.strip() else None
-    except ValueError:
-        existing = None
-    if existing and existing.get("state") == "OPEN":
+        existing = open_pr(repo, branch, base, a.draft, head)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        return _fail(str(exc))
+    if before and (not existing or existing["url"] != before["url"]):
+        return _fail("PR changed during the push. Inspect the branch before retrying.")
+    if existing:
         print(f"pr {existing['url']} (already open; body unchanged)")
         return 0
 
@@ -177,14 +266,23 @@ def main(argv: list) -> int:
             f.write(_message(argparse.Namespace(message="", body=a.body, fixes=a.fixes, trailer=None)).strip() + "\n")
         body_file = tmp
     try:
-        cmd = [*_gh(), "pr", "create", "--base", a.base or default]
+        cmd = [*_gh(), "pr", "create", "--repo", repo, "--head", branch, "--base", base]
         # No subject or title: gh fills both from the branch's commits.
         cmd += ["--title", title, "--body-file", body_file] if title else ["--fill"]
-        r = _run(cmd + (["--draft"] if a.draft else []))
+        if before_write:
+            before_write(repo, branch, head)
+        try:
+            _run(cmd + (["--draft"] if a.draft else []), timeout=90)
+        except (OSError, subprocess.TimeoutExpired):
+            pass  # The server may have accepted the request. Reconcile exactly once below.
+        try:
+            verified = open_pr(repo, branch, base, a.draft, head)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            return _fail(str(exc))
     finally:
         if tmp:
             os.unlink(tmp)
-    if r.returncode != 0:
-        return _fail("pr create failed (commit and push succeeded)\n" + (r.stdout + r.stderr).strip())
-    print(f"pr {r.stdout.strip().splitlines()[-1]} (opened)")
+    if not verified:
+        return _fail("PR creation unconfirmed after push. Check GitHub before retrying.")
+    print(f"pr {verified['url']} (opened)")
     return 0

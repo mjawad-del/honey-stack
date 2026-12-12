@@ -9,7 +9,7 @@ import unittest
 from unittest.mock import patch as mock
 from helpers import REPO
 from honey import paths
-from honey.rsi import patch, store, text
+from honey.rsi import autonomy, improve, patch, review, store, text
 
 @unittest.skipIf(os.name == 'nt', 'RSI autonomous skill patching is not supported on Windows yet')
 class Drafting(unittest.TestCase):
@@ -28,13 +28,13 @@ class Drafting(unittest.TestCase):
             shutil.copytree(source, target) if source.is_dir() else shutil.copy2(source, target)
         self.git('add', '.'); self.git('commit', '-qm', 'initial')
         self.proposal = {'id': 'p-new', 'type': 'skill_new', 'title': 'Repeated changelog task', 'evidence': [
-            {'sid': 'claude-one', 'q': 'Write release notes from these changes', 'quarantined': False},
-            {'sid': 'claude-two', 'q': 'Prepare release notes for this update', 'quarantined': False}]}
+            {'sid': 'claude-one', 'origin': 'user', 'q': 'Write release notes from these changes', 'quarantined': False},
+            {'sid': 'claude-two', 'origin': 'user', 'q': 'Prepare release notes for this update', 'quarantined': False}]}
         self.draft = {'name': 'release-notes', 'description': 'Use when asked to prepare release notes.',
                       'body': '# Release notes\nRead changes and group user-visible updates. Verify claims against the diff.',
                       'rationale': 'Repeated request with no existing matching skill',
                       'cases': [{'prompt': 'Write release notes for these changes.', 'should_fire': True, 'reply_regex': ''},
-                                {'prompt': 'What is two plus two?', 'should_fire': False, 'reply_regex': ''}]}
+                                {'prompt': 'Where are the release notes stored?', 'should_fire': False, 'reply_regex': ''}]}
 
     def git(self, *args):
         return subprocess.run(['git', '-C', str(self.root), *args], check=True, capture_output=True, text=True, encoding='utf-8').stdout.strip()
@@ -57,7 +57,9 @@ class Drafting(unittest.TestCase):
         self.assertEqual(len(child['eval']['after']), 5)
 
     def test_keyword_only_or_untrusted_requests_do_not_call_provider(self):
-        for evidence in [[{'q': 'next one'}], [dict(e, quarantined=True) for e in self.proposal['evidence']]]:
+        for evidence in [[{'q': 'next one'}], [dict(e, quarantined=True) for e in self.proposal['evidence']],
+                         [dict(e, origin='system') for e in self.proposal['evidence']],
+                         [dict(e, event='tool') for e in self.proposal['evidence']]]:
             with mock('honey.rsi.reflect.call_llm') as provider:
                 result = patch.propose_new(dict(self.proposal, evidence=evidence))
             self.assertIn('evidence', str(result))
@@ -93,11 +95,55 @@ class Drafting(unittest.TestCase):
         self.assertIn('Reproduce first.', (self.root / 'skills/debug/SKILL.md').read_text(encoding="utf-8"))
 
     def test_paid_draft_failure_retains_conservative_cost(self):
-        with mock('honey.rsi.reflect.call_llm', side_effect=RuntimeError('invalid provider JSON')):
+        with mock('honey.rsi.reflect.healthy_engines', return_value=[('claude', 'stub')]), \
+                mock('honey.rsi.reflect.call_llm', side_effect=RuntimeError('invalid provider JSON')):
             with self.assertRaises(RuntimeError):
                 patch.propose_new(self.proposal)
         costs = store.read_jsonl(paths.path('costs.jsonl'))
         self.assertEqual(sum(c.get('usd') or 0 for c in costs), 0.15)
         self.assertFalse(costs[-1]['ok'])
+        self.assertIn('duration_ms', costs[-1])
+
+    def test_competing_decision_during_provider_call_is_preserved(self):
+        autonomy.configure(True)
+        proposal = review.add(2, 'skill_new', 'New reports workflow', '', '', self.proposal['evidence'], 'reports')
+        available = []
+        def generate(*args, **kwargs):
+            with store.lock(blocking=False) as got:
+                available.append(got)
+                review.decide(proposal['id'], 'never')
+            return self.draft, 0.04, 'fallback'
+        with mock('honey.rsi.reflect.call_llm', side_effect=generate), \
+                mock.object(patch, 'run_eval', side_effect=self.evaluate) as evaluate, store.job_lock():
+            improve.run()
+        self.assertEqual(available, [True])
+        evaluate.assert_not_called()
+        self.assertEqual([(row['id'], row['status']) for row in review.all_proposals()], [(proposal['id'], 'never')])
+        cost = store.read_jsonl(paths.path('costs.jsonl'))[-1]
+        self.assertEqual((cost['engine'], cost['usd']), ('fallback', 0.04))
+
+    def test_no_fallback_after_authority_is_withdrawn(self):
+        autonomy.configure(True)
+        def first(*args, **kwargs):
+            autonomy.configure(False)
+            raise RuntimeError('quota exceeded')
+        with mock.dict(os.environ, HONEY_FAKE_LLM=''), store.job_lock(), \
+                mock('honey.rsi.reflect.engines', return_value=[('claude','c'),('codex','x')]), \
+                mock('honey.rsi.reflect.call_llm', side_effect=first) as provider:
+            with self.assertRaisesRegex(ValueError, 'inputs changed'):
+                patch.propose_new(self.proposal)
+            self.assertEqual(provider.call_count, 1)
+        self.assertEqual(len(store.read_jsonl(paths.path('costs.jsonl'))), 1)
+
+    def test_runtime_change_during_evaluation_discards_the_result(self):
+        def evaluate(*args):
+            self.root.joinpath('skills/debug/SKILL.md').write_text('Independent change', encoding='utf-8')
+            return self.evaluate(*args)
+        with mock('honey.rsi.reflect.call_llm', return_value=(self.draft, 0, 'fake')), \
+                mock.object(patch, 'run_eval', side_effect=evaluate), store.job_lock():
+            with self.assertRaisesRegex(ValueError, 'changed'):
+                patch.propose_new(self.proposal)
+        self.assertEqual(review.all_proposals(), [])
+        self.assertNotIn('rsi/', self.git('branch', '--list'))
 
 if __name__ == '__main__': unittest.main()

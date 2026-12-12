@@ -30,19 +30,22 @@ _FILLER = r'(?:(?:please|pls|ok(?:ay)?|yes|yeah|yep|sure|alright|now|then|so|and
 DIRECT_ACTION = re.compile(r'^\s*' + _FILLER + r"(?:do it|go ahead|go for it|proceed|ship it|let'?s (?:go|do it))\b", re.I)
 IMPERATIVE = re.compile(r'^\s*' + _FILLER + r'(?:' + _VERBS + r')\b', re.I)
 FOLLOWUP = re.compile(r'^\s*(?:also\b|but\b|no[, ]|that\b|it\b|same\b)', re.I)
-QUESTION = re.compile(r'^\s*(?:what|why|how|which|tell me|explain|inspect)\b|\?', re.I)
-STATUS = re.compile(r'^\s*(?:what(?:\s+is|\'s)\s+(?:the\s+)?(?:status|progress)|any\s+(?:updates?|progress)|status\??$|how\s+is\s+it\s+going)', re.I)
+QUESTION = re.compile(r'^\s*(?:what|why|how|which|when|where|who|tell me|explain|inspect|am i|is|are|did|does|'
+                      r'do (?:i|we|you)|have (?:i|we|you)|should (?:i|we)|'
+                      r'(?:can|could|would|will) you (?:tell|show|explain))\b|\?', re.I)
+PROPOSED_ACTION = re.compile(r'^\s*(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:' + _VERBS + r')\b', re.I)
+YES = re.compile(r'^\s*(?:yes|yep|yup|sure|okay|ok)(?:,? please)?[.!\s]*$', re.I)
 NAME = re.compile(r'^[a-z][a-z0-9-]{0,39}$')
 
 
 def _uninstall_request(prompt):
     """Infer removal from its target; UI nouns and location text are not apps."""
-    clauses = re.split(r'[!?;\n]|\.(?:\s|$)|\band\s+(?=(?:remove|uninstall)\b)', prompt, flags=re.I)
-    for clause in clauses:
-        action = re.search(r'\b(remove|uninstall)\s+(.+)', clause, re.I)
-        if not action:
-            continue
-        target = re.split(r'\s+(?:from|in|on|and|then|with)\b', action[2], maxsplit=1, flags=re.I)[0]
+    from honey import recall
+    body = recall.prose(prompt)
+    # The operation must be unquoted, but its operand may be a quoted path.
+    for action in re.finditer(r'\b(remove|uninstall)(?=\s)', recall.mask_quotes(body), re.I):
+        target = re.split(r'[!?;\n]|\.(?:\s|$)|\s+(?:from|in|on|and|then|with)\b',
+                          body[action.end():], maxsplit=1, flags=re.I)[0]
         target = re.sub(r'\bcompletely\b', '', target, flags=re.I).strip(' ,\"\'')
         # These words identify an interface edit even in phrases like "uninstall menu item".
         if re.search(r'\b(button|logo|icon|sidebar|label|menu|dialog|page|header|footer|link|option)\b', target, re.I):
@@ -85,34 +88,50 @@ def create(state, request, mode, operation, cwd, targets=(), checks=None, approv
     return task
 
 
+def imperative(prompt):
+    return bool(DIRECT_ACTION.match(prompt)) or any(IMPERATIVE.match(part) for part in re.split(r'[.?!\n;]+', prompt))
+
+
 def advance(ctx, prompt):
     """Keep explicit continuations; a fresh request starts with no prior proof or authority."""
+    from honey import intent, recall
+    from honey.rsi import signals
     old = ctx.state.get('task')
     if (not isinstance(old, dict) or old.get('mode') not in ('inspect', 'execute')
             or not isinstance(old.get('checks'), list) or not isinstance(old.get('approved_actions'), list)
             or any(not isinstance(action, str) for action in old['approved_actions'])):
         old = None
-    if old and STATUS.search(prompt) and not INSPECT.search(prompt):
+    request, prompt = prompt, recall.action_text(prompt)
+    if old and not prompt.strip():
         return
-    explicit = bool(INSPECT.search(prompt))
-    direct = bool(DIRECT_ACTION.match(prompt))
-    imperative = direct or any(IMPERATIVE.match(part) for part in re.split(r'[.?!\n;]+', prompt))
-    question = bool(QUESTION.search(prompt)) and not imperative
-    has_action = direct or bool(ACTION.search(prompt))
-    from honey.rsi import signals
-    continuation = bool(set(signals.classify(prompt)) & {'continue', 'accept'}) or bool(FOLLOWUP.match(prompt))
-    # An explicit read-only request holds until the user asks for an action; "yes"/"continue" only
-    # unlocks inspection that came from a question.
+    explicit = not prompt.strip() or bool(INSPECT.search(prompt))
+    action = imperative(prompt)
+    question = not action and bool(intent.TIMING.fullmatch(prompt) or intent.status_check(prompt)
+                                   or QUESTION.search(prompt) or intent.question_only(prompt))
+    resume = bool(intent.CONTINUE.fullmatch(prompt))
+    yes = bool(YES.fullmatch(prompt))
+    continuation = resume or yes or bool(set(signals.classify(prompt)) & {'continue', 'accept'})
+    # "Continue" preserves mode. A bare "yes" confirms only a proposed action, never an advice request.
+    confirm = (old and old['mode'] == 'inspect' and not old.get('read_only', True)
+               and yes and isinstance(old.get('request'), str) and PROPOSED_ACTION.match(old['request']))
+    if confirm:
+        create(ctx.state, old['request'], 'execute', old['operation'], old['cwd'], old['targets'],
+               task_constraints=old.get('constraints', []))
+        ctx.dirty = True
+        return
+    has_action = action or bool(ACTION.search(prompt))
     held = bool(old) and old['mode'] == 'inspect' and old.get('read_only', True) and not has_action
-    unlock = bool(old) and old['mode'] == 'inspect' and (has_action or not old.get('read_only', True))
-    if old and (continuation or held) and not explicit and not question and not unlock:
-        for action in list(old['approved_actions']):
-            if re.search(r"\b(?:no|not|never|don't|without)\s+(?:\w+\s+){0,2}" + action + r'\b', prompt, re.I):
-                old['approved_actions'].remove(action)
+    side_question = question and not PROPOSED_ACTION.match(prompt)
+    restriction = not action and bool(recall.RESTRICTION.match(prompt))
+    if old and not explicit and (side_question or held or restriction or
+                                 (continuation or FOLLOWUP.match(prompt)) and not (old['mode'] == 'inspect' and has_action)):
+        for approval in list(old['approved_actions']):
+            if re.search(r"\b(?:no|not|never|don't|without)\s+(?:\w+\s+){0,2}" + re.escape(approval) + r'\b', prompt, re.I):
+                old['approved_actions'].remove(approval)
                 ctx.dirty = True
         return
-    mode = 'inspect' if explicit or question else 'execute'
-    operation = ('uninstall' if _uninstall_request(prompt)
+    mode = 'inspect' if explicit or question or restriction or continuation and not has_action else 'execute'
+    operation = ('uninstall' if re.search(r'\b(?:remove|uninstall)\b', prompt, re.I) and _uninstall_request(request)
                  else 'startup' if re.search(r'\b(startup|login items?)\b', prompt, re.I)
                  else 'code' if re.search(r'\b(fix|implement|code|parser|function|bug|refactor|build)\b', prompt, re.I)
                  else 'generic')
@@ -120,7 +139,7 @@ def advance(ctx, prompt):
     approved = [a for a in ('commit', 'push', 'merge', 'deploy', 'remove', 'disable')
                 if mode == 'execute' and re.search(r'\b' + a + r'\b', prompt, re.I)
                 and not re.search(r"\b(?:no|not|never|don't|without)\s+(?:\w+\s+){0,2}" + a + r'\b', prompt, re.I)]
-    create(ctx.state, prompt, mode, operation, ctx.payload.get('cwd') or os.getcwd(), approved=approved,
+    create(ctx.state, request, mode, operation, ctx.payload.get('cwd') or os.getcwd(), approved=approved,
            read_only=explicit)
     ctx.dirty = True
 
@@ -164,6 +183,10 @@ def _strip_stderr_redirects(words):
     return out
 
 
+_NO_CHECK_FLAGS = frozenset(('--help', '-h', '--version', '-V', '--collect-only', '--collectonly',
+                             '--dry-run', '--no-run', '--listTests', '--showConfig', '--exec-path'))
+
+
 def _single_command_kind(words, _depth=0):
     if not words or _depth > 2:
         return None
@@ -179,11 +202,20 @@ def _single_command_kind(words, _depth=0):
             return 'read'
         if len(args) > 1 and args[0] == 'task' and args[1] in TASK_ACTIONS:
             return 'read'  # bookkeeping changes evidence, not the task's target state
+        if len(args) > 1 and args[0] == 'run':
+            if args[1] in ('status', 'next', 'lessons', 'handoff', 'check'):
+                return 'read'  # an explicit integration check records its own evidence
+            if args[1] in ('start', 'claim', 'dispatch', 'renew', 'fail', 'retry', 'pause', 'resume',
+                           'cancel', 'deliver', 'finish', 'feedback', 'forget'):
+                return 'state'  # changes coordination or delivery state, never the source tree
     # A redirected project/test path needs an explicitly mapped check, not automatic credit.
     external = any(a.split('=', 1)[-1].startswith(('/', '../', '~/', '..\\')) or re.match(r'[A-Za-z]:[\\/]', a.split('=', 1)[-1])
                    or a.split('=', 1)[0] in ('-C', '--cwd', '--prefix', '--directory', '--rootdir', '--git-dir', '--work-tree')
                    for a in args)
-    check = None if external else 'check'
+    no_check = any(a in _NO_CHECK_FLAGS or '..' in a.replace('\\', '/').split('/') for a in args)
+    if exe == 'go' and any(a.split('=', 1)[0] in ('-list', '-n') for a in args):
+        no_check = True
+    check = None if external or no_check else 'check'
     if exe in ('uv', 'poetry', 'pipenv') and args[:1] == ['run'] and len(args) > 1:
         return check if _single_command_kind(args[1:], _depth + 1) == 'check' else None
     if exe in ('npx', 'pnpx', 'bunx'):
@@ -212,10 +244,12 @@ def _single_command_kind(words, _depth=0):
             or exe in ('make', 'just') and args[:1] in (['test'], ['check'], ['lint'], ['typecheck'])):
         return check
     if exe == 'git':
+        direct_diff = args[:1] == ['diff']
         while args and args[0].startswith('-'):
             n = 2 if args[0] in ('-C', '-c', '--git-dir', '--work-tree') else 1
             args = args[n:]
-        if args[:1] == ['diff'] and '--check' in args:
+        options = args[:args.index('--')] if '--' in args else args
+        if direct_diff and '--check' in options and not any(a.startswith('--output') for a in options):
             return check
         if args and args[0] in ('apply', 'checkout', 'restore', 'reset', 'clean', 'merge', 'rebase', 'cherry-pick'):
             return 'mutation'
@@ -252,10 +286,21 @@ def _single_command_kind(words, _depth=0):
     return None
 
 
+def check_argv(argv):
+    """No shell is involved. Quoted operators are arguments and can never start a second command."""
+    if (not argv or any(not isinstance(a, str) or '\0' in a or '\n' in a or '\r' in a
+                        or re.fullmatch(r'[;&|<>()]+', a)
+                        for a in argv)):
+        return False
+    return _single_command_kind(list(argv)) == 'check'
+
+
 def command_kind(command):
     """Recognize direct check/mutation commands and safe read/&& check chains; arbitrary code stays unknown."""
     if not isinstance(command, str) or any(c in command for c in ('\n', '\r', '$', '`')):
         return None
+    if re.search(r"""['"\\][;&|<>]""", command):
+        return None  # Shlex otherwise turns a quoted operator into a chain separator.
     try:
         lexer = shlex.shlex(command, posix=True, punctuation_chars=True)
         lexer.whitespace_split = True
@@ -301,7 +346,7 @@ def _outcome(task, fingerprint, status):
     if len(outcomes) > 40:
         task['check_overflow'] = True
         del outcomes[next(iter(outcomes))]
-    task['evidence'].pop('verification', None)
+    # A rerun withdraws every name linked to that command, leaving independent checks intact.
     for name, proof in list(task['evidence'].items()):
         if proof.get('fingerprint') == fingerprint:
             del task['evidence'][name]
@@ -312,11 +357,78 @@ def _tracked(task, command):
             or sha256((command or '').encode()).hexdigest() in task.get('check_outcomes', {}))
 
 
+def _may_change(task, event):
+    if event.get('kind') in ('edit', 'opaque'):
+        return True
+    if event.get('kind') != 'shell':
+        return False
+    cmd = event.get('command')
+    kind = command_kind(cmd)
+    return kind == 'mutation' or kind is None and not _tracked(task, cmd)
+
+
 def _invalidate(ctx, task, preserve_runner=False):
     task['mutation'] += 1
+    if not preserve_runner:
+        task['source_mutation'] = task['mutation']
     task['evidence'] = {name: proof for name, proof in task['evidence'].items()
                         if preserve_runner and proof.get('source') == 'runner'}
     ctx.dirty = True
+
+
+def _in_workspace(path, cwd):
+    """Compare checkout roots, including nested worktrees and subdirectories."""
+    def root(value):
+        while not os.path.lexists(os.path.join(value, '.git')):
+            parent = os.path.dirname(value)
+            if parent == value:
+                return None
+            value = parent
+        return value
+
+    path, cwd = (os.path.normcase(os.path.realpath(v)) for v in (path, cwd))
+    checkout, target = root(cwd), root(path)
+    if checkout or target:
+        return checkout == target
+    try:
+        return os.path.commonpath([path, cwd]) == cwd
+    except ValueError:  # Different Windows drives.
+        return False
+
+
+def child_mutation(ctx, event):
+    """A child can invalidate shared proof. Its own successful checks cannot certify the parent."""
+    task = ctx.state.get('task')
+    if not task or event.get('kind') not in ('edit', 'shell', 'opaque'):
+        return
+    cmd = event.get('command') or ''
+    if event['kind'] == 'shell' and command_kind(cmd) in ('read', 'check', 'state'):
+        return
+    cwd = _absolute(event.get('cwd') or task['cwd'], task['cwd'])
+    files = re.findall(r'^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$', cmd, re.M)
+    files = files or [event.get('path') or cwd]
+    if event['kind'] == 'shell' and not _in_workspace(cwd, task['cwd']):
+        # A worker in a separate checkout can still explicitly target the shared one.
+        try:
+            words = shlex.split(cmd, posix=os.name != 'nt')
+        except ValueError:
+            words = []
+        for word in words[1:]:
+            path = word.split('=', 1)[-1].strip('"\'')
+            if os.path.isabs(path) or path.startswith(('../', '..\\', '~/')):
+                files.append(path)
+    if any(_in_workspace(_absolute(path, cwd), task['cwd']) for path in files):
+        _invalidate(ctx, task)
+        ctx.state['edited'] = True
+
+
+def begin_attempt(task, fingerprint, call_id):
+    """Start order, not completion order, owns the outcome of each command."""
+    attempts = task.setdefault('latest_attempts', {})
+    attempts.pop(fingerprint, None)
+    attempts[fingerprint] = call_id
+    if len(attempts) > 80:
+        del attempts[next(iter(attempts))]
 
 
 def start_tool(ctx, event):
@@ -325,15 +437,21 @@ def start_tool(ctx, event):
     if not task or event.get('kind') != 'shell':
         return
     call_id = event.get('call_id')
+    fingerprint = sha256(event['command'].encode()).hexdigest()
+    local = _absolute(event.get('cwd') or ctx.payload.get('cwd') or task['cwd'], task['cwd']) == task['cwd']
     if call_id:
         starts = ctx.state.setdefault('tool_starts', {})
-        starts[call_id] = {'task': task['id'], 'mutation': task['mutation']}
+        if call_id in starts or call_id in task['seen_calls']:
+            return
+        starts[call_id] = {'task': task['id'], 'mutation': task['mutation'],
+                           'fingerprint': fingerprint, 'local': local}
         if len(starts) > 80:
             ctx.state['tool_start_overflow'] = True
             del starts[next(iter(starts))]
-    if (_tracked(task, event.get('command'))
-            and _absolute(event.get('cwd') or ctx.payload.get('cwd') or task['cwd'], task['cwd']) == task['cwd']):
-        _outcome(task, sha256(event['command'].encode()).hexdigest(), 'unknown')
+    if local:
+        begin_attempt(task, fingerprint, call_id)
+        if _tracked(task, event['command']):
+            _outcome(task, fingerprint, 'unknown')
     ctx.dirty = True
 
 
@@ -342,46 +460,55 @@ def record_tool(ctx, event):
     if not task:
         return
     call_id = event.get('call_id')
-    start = ctx.state.get('tool_starts', {}).get(call_id)
-    if start and start['task'] != task['id']:
-        if event.get('completed'):
-            ctx.state['tool_starts'].pop(call_id, None)
-            ctx.dirty = True
-        return
     if call_id and call_id in task['seen_calls']:
         return
+    cmd = event.get('command') or ''
+    fingerprint = sha256(cmd.encode()).hexdigest()
+    cwd = _absolute(event.get('cwd') or ctx.payload.get('cwd') or task['cwd'], task['cwd'])
+    start = ctx.state.get('tool_starts', {}).get(call_id)
+    if (not call_id and event.get('kind') == 'shell' and event.get('exit_code') == 0
+            and not event.get('error') and task['check_outcomes'].get(fingerprint) in ('unknown', 'failed')):
+        # Without an ID a completion cannot be matched to an outstanding attempt or prove a retry.
+        return
+    if start and (start['task'] != task['id'] or start.get('fingerprint') != fingerprint
+                  or start.get('local') != (cwd == task['cwd'])
+                  or start['local'] and task.get('latest_attempts', {}).get(fingerprint) != call_id):
+        # An obsolete check cannot supersede newer evidence. A late edit still
+        # changes the workspace even if a newer call finished first.
+        if _may_change(task, event) and _in_workspace(cwd, task['cwd']):
+            _invalidate(ctx, task)
+        if event.get('completed'):
+            ctx.state['tool_starts'].pop(call_id, None)
+            task['seen_calls'] = (task['seen_calls'] + [call_id])[-80:]
+            ctx.dirty = True
+        return
+    if event.get('kind') == 'shell' and not start:
+        # Some hosts deliver only a PostToolUse, possibly incomplete first.
+        start_tool(ctx, event)
     # Starting an unverified rerun cannot preserve an earlier claim that this check passed.
     if event.get('kind') == 'shell' and event.get('exit_code') is None and not event.get('error'):
-        if (_tracked(task, event.get('command'))
-                and _absolute(event.get('cwd') or ctx.payload.get('cwd') or task['cwd'], task['cwd']) == task['cwd']):
-            fingerprint = sha256(event['command'].encode()).hexdigest()
-            _outcome(task, fingerprint, 'unknown')
-            ctx.dirty = True
-        elif command_kind(event.get('command')) != 'read':
+        if not _tracked(task, cmd) and command_kind(cmd) not in ('read', 'state'):
             _invalidate(ctx, task)
         return
     if call_id:
         task['seen_calls'] = (task['seen_calls'] + [call_id])[-80:]
     before_mutation = task['mutation']
-    if (mutation(event) or event.get('kind') == 'opaque'
-            or event.get('kind') == 'shell' and command_kind(event.get('command')) not in ('read', 'check')
-            and not _tracked(task, event.get('command'))):
+    if _may_change(task, event):
         _invalidate(ctx, task, preserve_runner=event.get('kind') == 'opaque' and not event.get('failed'))
         if event.get('path'):
             target = _absolute(event['path'], task['cwd'])
             task['targets'] = list(dict.fromkeys(task['targets'] + [target]))[-20:]
-    cmd = event.get('command') or ''
-    cwd = _absolute(event.get('cwd') or ctx.payload.get('cwd') or task['cwd'], task['cwd'])
-    start = ctx.state.get('tool_starts', {}).pop(call_id, None)
-    fresh = (start == {'task': task['id'], 'mutation': before_mutation} if start is not None
+    ctx.state.get('tool_starts', {}).pop(call_id, None)
+    fresh = (start['mutation'] == before_mutation if start is not None
              else not ctx.state.get('tool_start_overflow'))
+    check = _tracked(task, cmd) and cwd == task['cwd']
     good = (event.get('exit_code') == 0 and not event.get('error') and event.get('supported')
-            and cwd == task['cwd'] and fresh)
+            and cwd == task['cwd'] and fresh and not (check and ownership_lost(ctx.state)))
     item = {'id': call_id, 'mutation': task['mutation'], 'success': bool(good),
-            'command': text.redact(cmd, 160), 'fingerprint': sha256(cmd.encode()).hexdigest(), 'cwd': cwd}
+            'command': text.redact(cmd, 160), 'fingerprint': fingerprint, 'cwd': cwd}
     if call_id:
         task['calls'] = (task['calls'] + [item])[-40:]
-    if _tracked(task, cmd) and cwd == task['cwd']:
+    if check:
         _outcome(task, item['fingerprint'], 'passed' if good else 'failed')
         if good and 'verification' in task['checks']:
             task['evidence']['verification'] = item
@@ -419,6 +546,18 @@ def _fresh(task, proof, outcomes):
             and outcomes.get(fingerprint) == 'passed')
 
 
+def ownership_lost(state):
+    """Previously saved or recovered work can be superseded in another session."""
+    task, info = state.get('task'), state.get('automation')
+    if not isinstance(task, dict):
+        return False
+    if (not isinstance(info, dict) or not task.get('id')
+            or task['id'] not in (info.get('saved_task'), info.get('resumed_task'))):
+        return False
+    from honey import automatic
+    return not automatic.owns(state)
+
+
 def missing(state):
     if not isinstance(state, dict):
         return ['invalid-task-record']
@@ -436,6 +575,8 @@ def missing(state):
     if (not isinstance(evidence, dict) or not isinstance(outcomes, dict)
             or not isinstance(task.get('targets', []), list)):
         return list(checks) + ['invalid-check-history']
+    if ownership_lost(state):
+        return list(checks) + ['recovery-ownership-lost']
     pending = [name for name in checks if not _fresh(task, evidence.get(name), outcomes)]
     if any(status != 'passed' for status in outcomes.values()):
         pending.append('failed-or-incomplete-check')
@@ -536,6 +677,8 @@ def _operate(a, file, command):
         elif a.action == 'verify':
             if not task or task.get('mode') != 'execute' or len(a.check) != 1 or a.check[0] not in task['checks']:
                 raise ValueError('choose one required check from an execution task')
+            if ownership_lost(state):
+                raise ValueError('Recovery ownership changed. Verify in the current session.')
             if sum(bool(v) for v in (a.tool_call, a.absent, a.present)) != 1:
                 raise ValueError('supply exactly one of --tool-call, --absent, or --present')
             if a.tool_call:
@@ -546,7 +689,8 @@ def _operate(a, file, command):
                 if not proof or not proof['success'] or not current:
                     raise ValueError('tool call lacks fresh successful evidence in this task workspace')
                 latest = next(c for c in reversed(task['calls']) if c['fingerprint'] == proof['fingerprint'])
-                if latest['id'] != proof['id'] or task['check_outcomes'].get(proof['fingerprint'], 'passed') != 'passed':
+                if (latest['id'] != proof['id'] or task['check_outcomes'].get(proof['fingerprint'], 'passed') != 'passed'
+                        or task.get('latest_attempts', {}).get(proof['fingerprint'], proof['id']) != proof['id']):
                     raise ValueError('tool call was superseded by a later or incomplete check')
                 if proof['fingerprint'] not in task['check_outcomes']:
                     _outcome(task, proof['fingerprint'], 'passed')

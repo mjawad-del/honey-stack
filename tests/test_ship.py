@@ -12,16 +12,36 @@ from helpers import REPO
 GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false"]
 
 FAKE_GH = """#!/usr/bin/env python3
-import json, os, sys
+import json, os, subprocess, sys
 log = os.environ["FAKE_GH_LOG"]
+previous = open(log).read() if os.path.exists(log) else ""
 with open(log, "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\\n")
-if sys.argv[1:3] == ["pr", "view"]:
+if sys.argv[1:3] == ["repo", "view"]:
+    print(json.dumps({"url": "https://github.com/o/r"}))
+elif sys.argv[1:3] in (["pr", "view"], ["pr", "list"]):
+    if os.environ.get("FAKE_GH_ERROR"):
+        sys.exit("rate limit")
+    if os.environ.get("ADVANCE_AFTER") == str(sum(json.loads(s)[:2] == ["pr","list"] for s in previous.splitlines())):
+        subprocess.run(["git", "commit", "-q", "--allow-empty", "-m", "concurrent change"], check=True)
+    created = next((json.loads(line) for line in previous.splitlines() if json.loads(line)[:2] == ["pr", "create"]), None)
     pr = os.environ.get("FAKE_GH_PR")
+    if created and not os.environ.get("FAKE_INVISIBLE"):
+        pr = "https://github.com/o/r/pull/9"
     if not pr:
+        if sys.argv[2] == "list":
+            print("[]"); sys.exit(0)
         print("no pull requests found", file=sys.stderr); sys.exit(1)
-    print(json.dumps({"url": pr, "state": "OPEN"}))
+    base = created[created.index("--base")+1] if created else "main"
+    head = subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
+    branch = subprocess.check_output(["git", "branch", "--show-current"], text=True).strip()
+    row = {"url":pr, "state":"OPEN", "headRefName":branch, "headRefOid":head, "baseRefName":base,
+           "isDraft":bool(created and "--draft" in created), "isCrossRepository":False}
+    row.update(json.loads(os.environ.get("FAKE_OVERRIDES", "{}")))
+    print(json.dumps([row] if sys.argv[2]=="list" else row))
 elif sys.argv[1:3] == ["pr", "create"]:
+    if os.environ.get("FAKE_LOST_REPLY"):
+        sys.exit("connection closed")
     print("https://github.com/o/r/pull/9")
 """
 
@@ -33,6 +53,7 @@ class Ship(unittest.TestCase):
         self.tmp = Path(tmp.name)
         remote, self.repo = self.tmp / "remote.git", self.tmp / "repo"
         subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(remote)], check=True)
+        subprocess.run(["git", "-C", str(remote), "remote", "add", "origin", "https://github.com/o/r.git"], check=True)
         subprocess.run(["git", "init", "-q", "-b", "main", str(self.repo)], check=True)
         self.git("remote", "add", "origin", str(remote))
         (self.repo / "a.txt").write_text("a\n", encoding="utf-8")
@@ -132,6 +153,69 @@ class Ship(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
         self.assertIn("pull/3", r.stdout)
         self.assertFalse([c for c in self.gh_calls() if c[:2] == ["pr", "create"]])
+
+    def test_mirror_must_match_the_github_destination(self):
+        self.git('-C', str(self.tmp / 'remote.git'), 'remote', 'set-url', 'origin', 'https://github.com/o/another.git')
+        self.git("commit", "--allow-empty", "-qm", "local")
+        self.assertNotEqual(self.ship("--pr").returncode, 0)
+        self.assertFalse(self.git('ls-remote','--heads','origin','feat/x'))
+
+    def test_concurrent_commit_during_lookup_is_not_published(self):
+        self.git("commit", "--allow-empty", "-qm", "intended")
+        result = self.ship('--pr', ADVANCE_AFTER='0')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.git('ls-remote','--heads','origin','feat/x'))
+
+    def test_bad_base_and_ambiguous_or_incomplete_head_cannot_start_a_push(self):
+        self.git("commit", "--allow-empty", "-qm", "intended")
+        for base in ('../main', 'feat/x', '-oops'):
+            self.assertNotEqual(self.ship('--pr', '--base=' + base).returncode, 0)
+        result = self.ship('--pr', FAKE_GH_PR='https://github.com/o/r/pull/2',
+                           FAKE_OVERRIDES='{"headRefOid": null}')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.git('ls-remote','--heads','origin','feat/x'))
+
+    def test_conflicting_pr_or_unknown_state_never_updates_a_remote(self):
+        (self.repo / "b.txt").write_text("b\n")
+        original = self.git("rev-parse", "HEAD")
+        for wrong in ({"baseRefName":"staging"}, {"headRefName":"other"}, {"isDraft":True},
+                      {"url":"https://github.com/o/other/pull/4"}, {"isCrossRepository":True}, None):
+            with self.subTest(wrong=wrong):
+                env = {"FAKE_GH_PR":"https://github.com/o/r/pull/3", "FAKE_OVERRIDES":json.dumps(wrong)}
+                if wrong is None:
+                    env = {"FAKE_GH_ERROR":"1"}
+                result = self.ship("--pr", "--base", "main", "-m", "test", "b.txt", **env)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(self.git("rev-parse", "HEAD"), original)
+                self.assertEqual(self.git("ls-remote", "--heads", "origin", "feat/x"), "")
+        self.assertFalse([c for c in self.gh_calls() if c[:2] == ["pr", "create"]])
+
+    def test_missing_explicit_base_is_detected_before_committing_or_pushing(self):
+        (self.repo / "b.txt").write_text("b\n")
+        initial = self.git("rev-parse", "HEAD")
+        self.git("update-ref", "refs/remotes/origin/deleted", initial)
+        result = self.ship("--pr", "--base", "deleted", "-m", "test", "b.txt")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("base", result.stderr)
+        self.assertEqual(self.git("rev-parse", "HEAD"), initial)
+        self.assertEqual(self.git("ls-remote", "--heads", "origin", "feat/x"), "")
+        self.assertFalse([c for c in self.gh_calls() if c[:2] == ["pr", "create"]])
+
+    def test_cannot_claim_success_on_stale_sha_or_missing_readback(self):
+        (self.repo / "b.txt").write_text("b\n")
+        r = self.ship("--pr", "-m", "feat: b", "b.txt", FAKE_OVERRIDES=json.dumps({"headRefOid":"e"*40}))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("head", r.stderr)
+        self.log.unlink()
+        r = self.ship("--pr", FAKE_INVISIBLE="yes")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertEqual(sum(c[:2] == ["pr", "create"] for c in self.gh_calls()), 1)
+
+    def test_lost_creation_response_is_reconciled_once(self):
+        (self.repo / "b.txt").write_text("b\n")
+        r = self.ship("--pr", "--draft", "-m", "feat: b", "b.txt", FAKE_LOST_REPLY="1")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(sum(c[:2] == ["pr", "create"] for c in self.gh_calls()), 1)
 
     def test_failed_check_commits_nothing(self):
         (self.repo / "b.txt").write_text("b\n")

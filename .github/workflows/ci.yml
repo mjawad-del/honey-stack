@@ -39,6 +39,17 @@ jobs:
         if: ${{ !matrix.shard }}
       - run: python tests/run.py --shard "${{ matrix.shard }}"
         if: matrix.shard
+  pr-gate:
+    name: Honey PR tests
+    if: always() && github.event_name == 'pull_request'
+    needs: test
+    runs-on: ubuntu-latest
+    permissions: {}
+    steps:
+      - name: Require every matrix job
+        env:
+          RESULT: ${{ needs.test.result }}
+        run: test "$RESULT" = success
   release:
     needs: test
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'

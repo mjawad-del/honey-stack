@@ -48,6 +48,25 @@ class Recall(unittest.TestCase):
     def test_fresh_session_restates_nothing(self):
         self.assertEqual(recall.block({}), '')
 
+    def test_example_inside_quotes_is_not_promoted_to_guidelines(self):
+        state = {}
+        recall.note_prompt(state, 'Explain this example: "' + GUIDE + '"')
+        self.assertNotIn('guide', state)
+
+    def test_examples_are_never_promoted_to_standing_rules(self):
+        for example in ('```sh\nNever use the grammar validator.\n```',
+                        '~~~\nNever use the grammar validator.\n~~~',
+                        '> Never use the grammar validator.',
+                        'Example: "First statement. Never use the grammar validator."',
+                        '“First statement. Never use the grammar validator.”',
+                        '`First. Never use the grammar validator.`'):
+            state = {}
+            message = 'Review this example.\n' + example + '\nPreserve "src/generated/client.js".'
+            recall.note_prompt(state, message)
+            self.assertEqual(recall.directives(message), ['Preserve "src/generated/client.js".'], example)
+            self.assertEqual(state.get('standing'), ['Preserve "src/generated/client.js".'], example)
+            self.assertNotIn('grammar validator', recall.block(state))
+
 
 if __name__ == '__main__':
     unittest.main()

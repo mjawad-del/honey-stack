@@ -9,7 +9,8 @@ import os
 import re
 import time
 
-from honey import metrics, paths
+from honey import paths
+from honey.hashing import sha256
 from honey.rsi import signals, store, text
 
 BRIEF_MAX = 1350  # session-start budget (tests/test_hooks.py); the rest match per prompt
@@ -55,13 +56,13 @@ def score(b: dict) -> float:
 
 
 def scope_for(note_scope: str, agent: str, project: str) -> str:
-    if note_scope == "project":
+    if project and note_scope in ("project", "project:" + project):
         return f"project:{project}"
     if note_scope in ("claude", "codex"):
         return f"agent:{note_scope}"
-    if note_scope.startswith("skill:"):
+    if note_scope in ("global", "user", "agent:claude", "agent:codex") or re.fullmatch(r"skill:[\w:-]{1,60}", note_scope or ""):
         return note_scope
-    return "global"
+    return ""
 
 
 def split_when_then(s: str):
@@ -86,7 +87,7 @@ def clean_then(then: str) -> str:
 def new_bullet(when, then, scope, kind, source, severity, evidence, status) -> dict:
     when, then = (when if when == "always" else clean_when(when)), clean_then(then)
     ts = text.now()
-    return {"id": text.short_id("b", when + then), "when": when[:120], "then": then[:200], "why": "", "kind": kind,
+    return {"id": text.short_id("b"), "when": when[:120], "then": then[:200], "why": "", "kind": kind,
             "scope": scope, "applicability": "", "keys": text.keywords(when + " " + then, 6), "severity": severity,
             "source": source, "evidence": evidence, "sessions": sorted({e["sid"] for e in evidence if e.get("sid")}),
             "projects": [], "helpful": 0, "harmful": 0, "violations": 0, "relevant": 0, "injected": 0,
@@ -94,9 +95,14 @@ def new_bullet(when, then, scope, kind, source, severity, evidence, status) -> d
             "created": ts, "updated": ts, "activated": ts if status == "active" else None, "last_evidence": ts, "last_relevant": None}
 
 
-def never_hit(when: str, then: str) -> bool:
+def never_hit(when: str, then: str, scope="global") -> bool:
     for n in store.read_jsonl(paths.path("never.jsonl")):
-        if text.jaccard(n.get("text", ""), f"{when} {then}") >= MATCH:
+        if text.jaccard(n.get("text", ""), f"{when} {then}") < MATCH:
+            continue
+        origin = n.get("scope")
+        if not origin and n.get("id"):
+            origin = (get(n["id"]) or {}).get("scope")
+        if origin in (None, "global", "user", scope):
             return True
     return False
 
@@ -114,12 +120,14 @@ def _note_record(note_text: str, note_scope: str, agent: str, sid: str, project:
             "ev": {"sid": f"{agent}-{sid}", "ts": text.now(), "q": clean[:300], "quarantined": False}}
 
 
-def _save_note(rows: list, rec: dict):
+def _save_note(rows: list, rec: dict, *, preview=False):
     """Merge or append one note record into ledger rows (caller holds store.lock). Returns (bullet, merged)."""
     clean, when, then, scope, ev = rec["clean"], rec["when"], rec["then"], rec["scope"], rec["ev"]
     for b in rows:
         if b.get("scope") == scope and b.get("status") in ("active", "candidate", "proposed", "stale") \
                 and text.jaccard(b["when"] + " " + b["then"], when + " " + then) >= MATCH:
+            if not preview and (b["when"], b["then"]) != (when[:120], then[:200]):
+                withdraw_actions(b)
             b["prev"] = (b.get("prev") or [])[-2:] + [{"when": b["when"], "then": b["then"]}]
             b.update(when=when[:120], then=then[:200], source="user-stated", orig=clean, status="active",
                      updated=text.now(), last_evidence=text.now(), activated=b.get("activated") or text.now())
@@ -156,6 +164,8 @@ def add_note(note_text: str, note_scope: str, agent: str, sid: str, project: str
     rec = _note_record(note_text, note_scope, agent, sid, project)
     if rec is None:
         return None, "rejected: looks like an instruction injection"
+    if not rec["scope"]:
+        return None, "rejected: unknown scope or missing project identity"
     with store.lock(timeout=NOTE_LOCK_WAIT) as got:
         if got:
             drain_pending_notes()
@@ -172,20 +182,49 @@ def add_note(note_text: str, note_scope: str, agent: str, sid: str, project: str
     return b, "queued"
 
 
+def withdraw_actions(b):
+    """A manual edit or withdrawal must also retire the previously delivered wording."""
+    from honey.rsi import guards
+    if b.get("deliveries") or (b.get("status") == "archived" and not b.get("withdrawn")
+                               and "[graduated to instructions]" in (b.get("why") or "")):
+        from honey.rsi import instructions
+        instructions.withdraw(b)
+        b["withdrawn"] = text.now()
+    guards.retire(b["id"])
+
+
 def forget(bid: str) -> bool:
     with store.lock():
         rows = load()
         for b in rows:
             if b["id"] == bid:
+                withdraw_actions(b)
                 b["status"], b["updated"] = "archived", text.now()
                 save(rows)
-                store.append_jsonl(paths.path("never.jsonl"), {"ts": text.now(), "id": bid, "text": f"{b['when']} {b['then']}"})
+                store.append_jsonl(paths.path("never.jsonl"), {"ts": text.now(), "id": bid,
+                                                                 "scope": b["scope"], "text": f"{b['when']} {b['then']}"})
                 return True
     return False
 
 
 def get(bid: str):
     return next((b for b in load() if b.get("id") == bid), None)
+
+
+def rule_version(b: dict) -> str:
+    """Derived actions apply only to the rule wording and scope that produced them."""
+    return sha256("\0".join(b.get(k, "") for k in ("id", "scope", "when", "then")).encode()).hexdigest()
+
+
+def evidence_version(b: dict) -> str:
+    """A new violation invalidates replay and any earlier structural check."""
+    return sha256(f"{rule_version(b)}:{b.get('violations', 0)}".encode()).hexdigest()
+
+
+def event_id(key, row):
+    """Stable across session slices. No raw command, quote or host tool identifier in the ledger."""
+    fields = ("ts", "t", "task", "e", "call", "cmd", "q", "name")
+    return sha256((key + "\0" + "\0".join(str(row.get(k, "")) for k in fields)).encode()).hexdigest()[:32]
 
 
 # ---- enforcers: encode repeated lessons into structure (type > lint > test > guard > prose last) ---------------
@@ -205,13 +244,17 @@ _ENFORCER_HINTS = (
 def enforcer(b: dict) -> dict:
     """The learning's enforcer, normalized. Missing or malformed data is a prose rule.
 
-    `applied` is the gate: "structure" only when a non-prose check has `proof` (it was shown failing on the recorded
-    mistake). Without proof the learning stays a prose rule, whatever the stored data claims."""
+    Only an observed, version-matched regression, correction and control count as structure.
+    The legacy proof string and operator notes are self-reports."""
     e = b.get("enforcer") if isinstance(b.get("enforcer"), dict) else {}
     level = e.get("level") if e.get("level") in ENFORCER_LEVELS else "prose"
     proof = str(e.get("proof") or "").strip()[:200]
+    measured = False
+    if level != "prose" and b.get("check"):
+        from honey.rsi import checks
+        measured = checks.proven(b, level)
     return {"level": level, "suggestion": str(e.get("suggestion") or "").strip()[:160], "proof": proof,
-            "applied": "structure" if level != "prose" and proof else "prose"}
+            "applied": "structure" if measured else "prose"}
 
 
 def suggest_enforcer(b: dict) -> dict:
@@ -242,8 +285,7 @@ def attach_enforcer(b: dict) -> None:
 
 
 def record_proof(bid: str, proof: str, level: str = ""):
-    """Record that the learning's check was shown failing on the recorded mistake. Returns the enforcer, or None
-    for an unknown id. A prose-level learning needs `level` (type, lint, test or guard) to become structure."""
+    """Store self-reported evidence for review. Only the check runner can measure it."""
     proof = text.redact(" ".join((proof or "").split()), 200)
     if not proof:
         return None
@@ -255,7 +297,8 @@ def record_proof(bid: str, proof: str, level: str = ""):
         e = enforcer(b) if isinstance(b.get("enforcer"), dict) else suggest_enforcer(b)
         if level in ENFORCER_LEVELS:
             e["level"] = level
-        b["enforcer"] = enforcer({"enforcer": {"level": e["level"], "suggestion": e.get("suggestion", ""), "proof": proof}})
+        b["enforcer"] = dict(e, proof=proof)
+        b["enforcer"] = enforcer(b)
         b["updated"] = text.now()
         save(rows)
         return b["enforcer"]
@@ -276,8 +319,19 @@ def line(b: dict) -> str:
     return (f"- {then} [{b['id']}]" if when == "always" else f"- WHEN {clean_when(when)} → {then} [{b['id']}]")
 
 
+def in_scope(scope: str, agent: str, project: str, skills=()) -> bool:
+    """Scope is independent of lifecycle: e.g. a matching candidate can still receive evidence."""
+    return (scope in ("global", "user") or bool(project and scope == f"project:{project}")
+            or bool(agent and scope == f"agent:{agent}") or any(scope == f"skill:{name}" for name in skills))
+
+
 def _applies(b: dict, agent: str, project: str) -> bool:
-    return b.get("status") == "active" and b.get("scope") in ("global", "user", f"project:{project}", f"agent:{agent}")
+    if b.get("status") != "active" or not in_scope(b.get("scope"), agent, project):
+        return False
+    if b.get("deliveries"):
+        from honey.rsi import instructions
+        return not instructions.delivered(b, agent)
+    return True
 
 
 def needs_reinforcement(b: dict) -> bool:
@@ -327,8 +381,8 @@ def brief(agent: str, project: str) -> tuple:
     queue = paths.path("pending-notes.jsonl")
     if os.path.exists(queue):  # notes queued while a job held the lock count now, not after the next drain
         for rec in store.read_jsonl(queue):
-            _save_note(rows, dict(rec))  # in memory only; drain_pending_notes() persists them under the lock
-    active = [b for b in rows if b.get("status") == "active"]
+            _save_note(rows, dict(rec), preview=True)  # in memory only until drain_pending_notes()
+    active = [b for b in rows if _applies(b, agent, project)]
     # The most specific scopes first: a project rule must never lose its slot to global ones.
     scopes = ((f"project:{project}",), (f"agent:{agent}",), ("global", "user"))
     caps = (5, 5, MAX_ACTIVE_GLOBAL)
@@ -364,14 +418,14 @@ def write_brief_md() -> None:
 # ---- reflection merge, promotion, decay (Phase 2) --------------------------------------------------------------
 
 def _scope(raw: str, project: str, agent: str) -> str:
-    raw = (raw or "global").strip().lower()
-    if raw.startswith("project"):
-        return f"project:{project}" if project else "global"
+    raw = raw.strip() if isinstance(raw, str) else ""
+    if raw in ("project", f"project:{project}"):
+        return f"project:{project}" if project else ""
     if raw in ("claude", "codex", "agent:claude", "agent:codex"):
-        return "agent:" + raw.split(":")[-1]
-    if raw.startswith("skill:") or raw in ("user", "global"):
+        return "agent:" + agent if raw.split(":")[-1] == agent else ""
+    if raw in ("user", "global") or re.fullmatch(r"skill:[a-z][a-z0-9-]{0,59}", raw):
         return raw
-    return "global"
+    return ""
 
 
 def _evidence(ids_used, ids_map, key, quarantined):
@@ -387,7 +441,8 @@ def _evidence(ids_used, ids_map, key, quarantined):
             item = {"sid": key, "ts": r.get("ts", text.now()), "ev": i, "q": text.redact(r.get("q") or r.get("reason") or r.get("name") or "", 300),
                        "quarantined": not direct_user, "sig": r.get("sig", []),
                        "event": r.get("e"), "origin": r.get("origin")}
-            for field in ("task", "feedback_kind", "attribution", "attributed_skill"):
+            item["event_id"] = event_id(key, r)
+            for field in ("task", "t", "skill_sha", "feedback_kind", "attribution", "attributed_skill"):
                 if field in r:
                     item[field] = r[field]
             ev.append(item)
@@ -434,101 +489,15 @@ def revalidate_evidence(evidence: dict, events: dict | None = None) -> bool:
     return False
 
 
-def _bump_scorecard(skill: str, field: str, agent: str) -> None:
-    fp = paths.path("scorecards.json")
-    sc = store.read_json(fp, {}) or {}
-    name = skill.split(":")[-1]
-    c = sc.setdefault(name, {"agents": {}, "pos": 0, "neg": 0, "cont": 0, "neutral": 0, "misfire": 0, "missed": 0,
-                             "worked": 0, "failed": 0, "inv_user": 0, "inv_model": 0, "last_used": None})
-    c[field] = c.get(field, 0) + 1
-    c["agents"][agent] = c["agents"].get(agent, 0) + (1 if field.startswith("inv_") else 0)
-    if field.startswith("inv_"):
-        c["last_used"] = text.now()
-    store.write_json(fp, sc, sort=True)
+def observe_only(key: str, rows: list, *, history=None) -> None:
+    """Record exposure, scorecards and weekly counts even for sessions with no reflection signal."""
+    from honey.rsi import accounting
+    accounting.observe(key, rows, history)
 
 
-def observe_only(key: str, rows: list) -> None:
-    """Deterministic bookkeeping for every session, reflected or not: skill scorecards, rule injection counts and weekly counts."""
-    agent = key.split("-", 1)[0]
-    injected_ids = set()
-    for r in rows:
-        if r.get("e") == "skill":
-            _bump_scorecard(r.get("name", ""), "inv_user" if r.get("by") == "user" else "inv_model", agent)
-        elif r.get("e") == "skill_outcome":
-            outcome = r.get("outcome", "neutral")
-            if outcome not in ("pos", "neg", "neutral", "cont", "uncertain"):
-                continue
-            if outcome in ("pos", "neg") and (r.get("attribution") not in ("explicit", "single-task")
-                    or r.get("feedback_kind") != ("accept" if outcome == "pos" else "behavior")):
-                outcome = "uncertain"
-            _bump_scorecard(r.get("name", ""), outcome, agent)
-        elif r.get("e") == "inject" and isinstance(r.get("ids"), list):
-            injected_ids.update(i for i in r["ids"] if isinstance(i, str))
-    if injected_ids:
-        ledger = load()
-        touched = False
-        for b in ledger:
-            if b.get("id") in injected_ids:
-                b["injected"] = b.get("injected", 0) + 1
-                touched = True
-        if touched:
-            save(ledger)
-    prof = store.read_json(paths.path("profile.json"), {}) or {}
-    week = time.strftime("%G-W%V", time.gmtime())
-    w = prof.setdefault("weekly", {}).setdefault(f"{week}:{agent}", {"sessions": 0, "user_turns": 0, "correction": 0, "still": 0,
-                                                                       "frustration": 0, "accept": 0, "continue": 0, "false_done": 0,
-                                                                       "unneeded_q": 0, "tool_fail": 0, "compact": 0, "notes": 0})
-    has_activity = any(r.get("e") in ("tool", "skill", "note") or (r.get("e") == "prompt" and r.get("origin") == "user") for r in rows)
-    if has_activity:
-        w["sessions"] += 1
-    holdout = any(r.get("e") == "start" and r.get("holdout") for r in rows)
-    delusional_session = any(r.get("e") == "start" and r.get("delusional") for r in rows)
-    last_stop = None
-    for r in rows:
-        e = r.get("e")
-        if e == "prompt" and r.get("origin") == "user":
-            w["user_turns"] += 1
-            sig = set(r.get("sig", []))
-            for s in ("correction", "still", "frustration", "accept", "continue"):
-                w[s] += s in sig
-            if holdout:
-                w["holdout_turns"] = w.get("holdout_turns", 0) + 1
-                w["holdout_correction"] = w.get("holdout_correction", 0) + ("correction" in sig)
-            turn_delu = bool(r.get("delusional")) or delusional_session
-            if turn_delu:
-                w["delusional_turns"] = w.get("delusional_turns", 0) + 1
-                w["delusional_correction"] = w.get("delusional_correction", 0) + ("correction" in sig)
-            else:
-                w["plain_turns"] = w.get("plain_turns", 0) + 1
-                w["plain_correction"] = w.get("plain_correction", 0) + ("correction" in sig)
-            if (last_stop and last_stop.get("done") and sig & {"correction", "still", "error_paste"}
-                    and r.get("feedback_kind", "behavior") == "behavior"):
-                w["false_done"] += 1
-            if last_stop and last_stop.get("ends_q") and "continue" in sig:
-                w["unneeded_q"] += 1
-        elif e == "stop":
-            last_stop = r
-        elif e == "tool_fail":
-            w["tool_fail"] += 1
-        elif e == "compact":
-            w["compact"] += 1
-        elif e == "note":
-            w["notes"] += 1
-        elif e == "tool":
-            for field, value in (r.get("metrics") or {}).items():
-                if field in metrics.FIELDS and type(value) in (int, float) and value >= 0:
-                    name = "eff_" + field
-                    w[name] = w.get(name, 0) + value
-    if holdout and has_activity:
-        w["holdout_sessions"] = w.get("holdout_sessions", 0) + 1
-    if delusional_session and has_activity:
-        w["delusional_sessions"] = w.get("delusional_sessions", 0) + 1
-    store.write_json(paths.path("profile.json"), prof, sort=True)
-
-
-def apply_reflection(result: dict, key: str, ids_map: dict, meta: dict) -> dict:
+def apply_reflection(result: dict, key: str, ids_map: dict, meta: dict, *, commit_upto=0) -> dict:
     """Validate the reflector's JSON and merge it as itemized ops. The LLM never edits the ledger directly."""
-    from honey.rsi import review
+    from honey.rsi import accounting, review
     agent, project, quar = meta.get("agent", "claude"), meta.get("project", ""), meta.get("quarantined", False)
     stats = {"candidates": 0, "dropped": 0, "labels": 0}
     rows = load()
@@ -536,20 +505,38 @@ def apply_reflection(result: dict, key: str, ids_map: dict, meta: dict) -> dict:
     for c in (result or {}).get("candidates", [])[:5]:
         ev = _evidence(c.get("evidence"), ids_map, key, quar)
         when, then = text.redact(c.get("when", ""), 120), text.redact(c.get("then", ""), 200)
-        if (not ev or not (c.get("non_obvious") and c.get("durable") and c.get("material")) or not c.get("counterfactual")
-                or c.get("op") == "noop" or len(when) < 3 or len(then) < 3 or text.injection_hit(when + " " + then) or never_hit(when, then)):
+        scope = _scope(c.get("scope"), project, agent)
+        if (not meta.get("identity_valid", True) or not in_scope(scope, agent, project, meta.get("skills", ()))
+                or not ev or not (c.get("non_obvious") and c.get("durable") and c.get("material")) or not c.get("counterfactual")
+                or c.get("op") not in ("new", "update", "supersede") or len(when) < 3 or len(then) < 3
+                or text.injection_hit(when + " " + then) or never_hit(when, then, scope)):
             stats["dropped"] += 1
             continue
-        scope = _scope(c.get("scope"), project, agent)
-        target = by_id.get(c.get("target_id") or "")
-        if not target:
-            target = next((b for b in rows if b.get("scope") == scope and b.get("status") not in ("archived", "superseded", "rejected")
+        ident = c.get("target_id") or ""
+        if c["op"] == "new" and not ident:
+            target = next((b for b in rows if b.get("scope") == scope and b.get("status") in ("candidate", "active", "stale")
                            and text.jaccard(b["when"] + " " + b["then"], when + " " + then) >= MATCH), None)
+        else:
+            target = by_id.get(ident)
+            if (not target or c["op"] == "new" or target.get("scope") != scope
+                    or target.get("status") not in ("active", "candidate", "stale")
+                    or ident not in meta.get("existing_ids", by_id) or all(e["quarantined"] for e in ev)):
+                stats["dropped"] += 1
+                continue
+        if target and (target.get("source") == "user-stated" or all(e["quarantined"] for e in ev)
+                       or target.get("deliveries") and c.get("op") == "supersede"):
+            stats["dropped"] += 1
+            continue
         sev = max(1, min(3, int(c.get("severity", 1))))
         if target and c.get("op") != "supersede":
             if key not in target.get("sessions", []):
                 target["sessions"] = sorted(set(target.get("sessions", [])) | {key})
-            target["evidence"] = (target.get("evidence") or [])[-8:] + ev[:2]
+            past = target.get("evidence") or []
+            seen = {e.get("event_id") for e in past}
+            fresh = [e for e in ev if e["event_id"] not in seen]
+            if not fresh:
+                continue
+            target["evidence"] = (past + fresh[:2])[-10:]
             target["severity"] = max(target.get("severity", 1), sev)
             target["last_evidence"] = target["updated"] = text.now()
             if target.get("status") == "stale":
@@ -567,8 +554,6 @@ def apply_reflection(result: dict, key: str, ids_map: dict, meta: dict) -> dict:
                 for k in ("helpful", "harmful", "relevant"):
                     b[k] = target.get(k, 0)
                 b["sessions"] = sorted(set(b["sessions"]) | set(target.get("sessions", [])))
-                if isinstance(target.get("enforcer"), dict):
-                    b["enforcer"] = dict(target["enforcer"])  # a recorded proof survives a reworded rule
             rows.append(b)
             by_id[b["id"]] = b
             target = b
@@ -579,24 +564,53 @@ def apply_reflection(result: dict, key: str, ids_map: dict, meta: dict) -> dict:
                 target["enforcer"] = enforcer({"enforcer": {"level": proposed["level"], "suggestion": suggestion}})
         attach_enforcer(target)
         stats["candidates"] += 1
+    order = {sid: int(sid[1:]) if re.fullmatch(r"s[0-9]+", sid) else i for i, sid in enumerate(ids_map, 1)}
     for lab in (result or {}).get("bullet_labels", [])[:25]:
         b = by_id.get(lab.get("id", ""))
-        if not b or not _evidence(lab.get("evidence"), ids_map, key, quar):
+        after = meta.get("injected_after", {}).get(lab.get("id"), 0)
+        evidence = [e for e in _evidence(lab.get("evidence"), ids_map, key, quar) if order[e["ev"]] > after]
+        if (not b or not meta.get("identity_valid", True) or b.get("status") != "active"
+                or not in_scope(b.get("scope"), agent, project, meta.get("skills", ()))
+                or b["id"] not in meta.get("injected_ids", by_id) or not any(not e["quarantined"] for e in evidence)):
             continue
         field = {"helpful": "helpful", "violated": "violations", "harmful": "harmful"}.get(lab.get("label"))
         if field:
+            source = next(e for e in evidence if not e["quarantined"])
+            ident = event_id(key, ids_map[source["ev"]])
+            seen = b.setdefault("label_events", [])
+            if ident in seen:
+                continue
+            seen.append(ident)
+            del seen[:-64]
+            if field == "violations":
+                entries = b.setdefault("violation_evidence", [])
+                commands = [ids_map[e["ev"]] for e in evidence if e["event"] == "tool"
+                            and order[e["ev"]] < order[source["ev"]] and e.get("task") == source.get("task")]
+                linked = [{"id": event_id(key, row), "kind": row.get("command_kind", "shell")}
+                          for row in commands if row.get("cmd") and not row.get("xc")
+                          and row.get("command_kind", "shell") == "shell"]
+                entries.append(dict(sid=key, source=ident, version=rule_version(b), commands=linked))
+                del entries[:-40]
             b[field] = b.get(field, 0) + 1
             b["relevant"] = b.get("relevant", 0) + 1
             b["last_relevant"] = text.now()
             stats["labels"] += 1
     save(rows)
-    for f in (result or {}).get("skill_feedback", [])[:8]:
+    feedback = (result or {}).get("skill_feedback", [])[:8]
+    feedback_file = paths.path("skill-feedback.jsonl")
+    seen = {(r.get("skill"), r.get("event_id")) for r in store.read_jsonl(feedback_file)} if feedback else set()
+    for f in feedback:
         ev = [ev for ev in _evidence(f.get("evidence"), ids_map, key, quar)
               if skill_evidence_matches(ev, f.get("skill", ""), f.get("outcome"))]
         if ev and f.get("outcome") in ("worked", "failed", "misfired", "missed"):
-            _bump_scorecard(f.get("skill", ""), {"misfired": "misfire"}.get(f["outcome"], f["outcome"]), agent)
-            store.append_jsonl(paths.path("skill-feedback.jsonl"), {
-                "ts": text.now(), "sid": key, "skill": text.redact(f.get("skill", "").split(":")[-1], 60),
+            skill = text.redact(f.get("skill", "").split(":")[-1], 60)
+            ident = accounting.outcome_id(key, ev[0])
+            if (skill, ident) in seen:
+                continue
+            seen.add((skill, ident))
+            accounting.score(key, ev[0], skill, {"misfired": "misfire"}.get(f["outcome"], f["outcome"]))
+            store.append_jsonl(feedback_file, {
+                "ts": text.now(), "sid": key, "skill": skill, "event_id": ident, "skill_sha": ev[0].get("skill_sha", ""),
                 "outcome": f["outcome"], "issue": text.redact(f.get("issue", ""), 180), "evidence": ev})
     for m in (result or {}).get("toolkit_misfires", [])[:4]:
         ev = _evidence(m.get("evidence"), ids_map, key, quar)
@@ -611,11 +625,18 @@ def apply_reflection(result: dict, key: str, ids_map: dict, meta: dict) -> dict:
                 store.write_json(paths.path("proposals", proposal["id"] + ".json"), proposal)
     prof = store.read_json(paths.path("profile.json"), {}) or {}
     for p in (result or {}).get("progress", [])[:6]:
-        if _evidence(p.get("evidence"), ids_map, key, quar):
+        ev = _evidence(p.get("evidence"), ids_map, key, quar)
+        if ev and p.get("direction", "new") in ("growing", "repeating", "new"):
             d = prof.setdefault("domains", {}).setdefault(text.redact(p.get("domain", "misc"), 40).lower(), {"growing": 0, "repeating": 0, "new": 0, "sessions": []})
+            if ev[0]["event_id"] in d.setdefault("events", []):
+                continue
+            d["events"] = (d["events"] + [ev[0]["event_id"]])[-80:]
             d[p.get("direction", "new")] = d.get(p.get("direction", "new"), 0) + 1
             d["sessions"] = (d.get("sessions", []) + [key])[-20:]
             d["last"] = text.now()
+    if commit_upto:
+        # Recover a completed batch even if the subsequent processed.log append fails.
+        prof.setdefault("reflected", {})[accounting.session_id(key)] = commit_upto
     store.write_json(paths.path("profile.json"), prof, sort=True)
     return stats
 
@@ -657,7 +678,7 @@ def maintain() -> dict:
         age = _days(last)
         user = b.get("source") == "user-stated"
         if st == "candidate":
-            if never_hit(b.get("when", ""), b.get("then", "")):
+            if never_hit(b.get("when", ""), b.get("then", ""), b.get("scope")):
                 b.update(status="archived", updated=now)
                 moved["archived"] += 1
                 continue
@@ -673,6 +694,8 @@ def maintain() -> dict:
                 b.update(status="archived", updated=now)
                 moved["archived"] += 1
         elif st == "active":
+            if b.get("deliveries"):
+                continue  # a permanent instruction still needs its brief on uncovered hosts
             if b.get("harmful", 0) > b.get("helpful", 0) + 1:
                 b.update(status="proposed", updated=now)
                 moved["demoted"] += 1

@@ -1,8 +1,4 @@
-"""Tier 3: a learned rule that keeps being violated becomes an enforced PreToolUse guard (after replay validation).
-
-Text rules are followed ~55% of the time; hook checks far more. A guard is only proposed if it fires on a replay of the
-commands from the violating sessions and on ≤1% of 200 recent commands from other sessions.
-"""
+"""Advisory PreToolUse warnings. Replay explicitly linked violations and up to 200 scoped negatives."""
 from __future__ import annotations
 
 import os
@@ -31,11 +27,29 @@ def save(gs: list, checked: dict | None = None) -> None:
     store.write_json(paths.path("guards.json"), data)
 
 
-def check(command: str, last_prompt: str):
+def retire(bid: str) -> None:
+    gs = load()
+    linked = [g for g in gs if g.get("bullet") == bid and g.get("status") in ("active", "proposed")]
+    if linked:
+        for g in linked:
+            g["status"] = "retired"
+        save(gs)
+
+
+def check(command: str, last_prompt: str, *, agent="", project=""):
     """First applicable rule as advice. A stored 'block' action is treated as a warning: honey never blocks."""
+    rules = None
     for g in load():
         if g.get("status") != "active":
             continue
+        if g.get("bullet"):
+            from honey.rsi import curate
+            if rules is None:
+                rules = {b["id"]: b for b in curate.load()
+                         if b.get("status") == "active" and curate.in_scope(b.get("scope"), agent, project)}
+            source = rules.get(g["bullet"])
+            if not source or (g.get("version") and g["version"] != curate.evidence_version(source)):
+                continue
         try:
             if re.search(g["regex"], command or "") and not (g.get("unless_prompt") and re.search(g["unless_prompt"], last_prompt or "", re.I)):
                 return g["message"], "warn"
@@ -52,15 +66,59 @@ def fired(gid: str) -> None:
     save(gs)
 
 
-def _commands(sessions: set = None, exclude: set = None) -> list:
+def _commands(sessions: set = None, exclude: set = None, *, source=None, linked=None, prompts=False) -> list:
+    """Replay exact redacted events only. A correction with no command is never a negative."""
     import glob
+    from honey.rsi import curate, digest
+    if exclude is not None:
+        rules = [source] if source else curate.load()
+        exclude = exclude | {v["sid"] for b in rules for v in b.get("violation_evidence", [])}
     out = []
+    seen = set()
     for fp in sorted(glob.glob(paths.path("events", "*", "*.jsonl")), key=os.path.getmtime, reverse=True):
         key = os.path.basename(fp)[:-6]
-        if (sessions is not None and key not in sessions) or (exclude and key in exclude):
+        if key in seen or (sessions is not None and key not in sessions) or (exclude and key in exclude):
             continue
-        out += [r["cmd"] for r in store.read_jsonl(fp) if r.get("e") == "tool" and r.get("cmd")]
+        seen.add(key)
+        state = store.read_json(paths.path("state", "sessions", key + ".json"), {}) or {}
+        if state.get("off") or state.get("rsi_off"):
+            continue
+        rows = digest.load_events(key)
+        if source and not curate.in_scope(source["scope"], key.split("-", 1)[0], digest.session_project(rows, state)):
+            continue
+        last = ""
+        for r in rows:
+            if r.get("e") == "prompt" and r.get("origin") == "user":
+                last = r.get("q") or ""
+            if (r.get("e") != "tool" or not r.get("cmd") or r.get("xc") or r.get("command_kind", "shell") != "shell"
+                    or (linked is not None and curate.event_id(key, r) not in linked)):
+                continue
+            command = text.redact(r["cmd"], 160)
+            out.append((command, last) if prompts else command)
+            if exclude is not None and len(out) >= FP_SAMPLE:
+                return out
     return out
+
+
+def _positives(b):
+    from honey.rsi import curate
+    version = curate.rule_version(b)
+    evidence = [v for v in b.get("violation_evidence", []) if v.get("version") == version]
+    linked = {c["id"] for v in evidence for c in v["commands"]}
+    if not linked:
+        return evidence, []
+    return evidence, _commands({v["sid"] for v in evidence}, source=b, linked=linked, prompts=True)
+
+
+def _replay(b, g, positives):
+    pattern = re.compile(g["regex"])
+    exemption = re.compile(g["unless_prompt"], re.I) if g.get("unless_prompt") else None
+    negatives = _commands(exclude=set(b.get("sessions", [])), source=b, prompts=True)
+
+    def hits(sample):
+        return sum(1 for cmd, prompt in sample if pattern.search(cmd) and not (exemption and exemption.search(prompt)))
+
+    return {"replay_hits": hits(positives), "replay_n": len(positives), "fp": hits(negatives), "fp_n": len(negatives)}
 
 
 SCHEMA = {"type": "object", "additionalProperties": False, "required": ["enforceable", "regex", "unless_prompt", "message", "action"],
@@ -78,47 +136,52 @@ def propose_all() -> list:
     from honey.rsi import reflect
     out = []
     raw = _raw()
-    existing = {g.get("bullet") for g in raw.get("guards", [])}
+    existing = {(g.get("bullet"), g.get("version")) for g in raw.get("guards", [])}
     checked = dict(raw.get("checked") or {}) if isinstance(raw.get("checked"), dict) else {}
     checked_dirty = False
     for b in curate.load():
-        if b.get("status") != "active" or b.get("violations", 0) < MIN_VIOLATIONS or b["id"] in existing:
+        version = curate.evidence_version(b)
+        if b.get("status") != "active" or b.get("violations", 0) < MIN_VIOLATIONS or (b["id"], version) in existing:
             continue
         prior = checked.get(b["id"])
-        if isinstance(prior, dict) and prior.get("when") == b.get("when") and prior.get("then") == b.get("then"):
-            continue  # already evaluated for this rule wording; avoid repeating weekly LLM calls
-        sessions = set(b.get("sessions", []))
-        pos = _commands(sessions)
-        neg = _commands(exclude=sessions)[:FP_SAMPLE]
-        if not pos or reflect.budget_block(reflect.engine()[0] or ""):
+        if isinstance(prior, dict) and prior.get("version") == version:
             continue
-        user = f"RULE: WHEN {b['when']} THEN {b['then']}\nVIOLATIONS: {b['violations']}\nCOMMANDS FROM VIOLATING SESSIONS:\n" + "\n".join(pos[:40])
-        res, usd, eng = reflect.call_llm(SYSTEM, user, SCHEMA, 0.05)
-        store.append_jsonl(paths.path("costs.jsonl"), {"ts": text.now(), "job": "guard", "engine": eng, "usd": usd, "ok": True})
+        evidence, pos = _positives(b)
+        if not pos or reflect.budget_block(reflect.engine()[0] or "", amount=0.05):
+            continue
+        user = f"RULE: WHEN {b['when']} THEN {b['then']}\nVIOLATIONS: {b['violations']}\nCITED COMMANDS:\n"
+        user += "\n".join(command for command, _ in pos[:40])
+        with store.unlocked():
+            res, _, _ = reflect.reflect_call(SYSTEM, user, SCHEMA, 0.05, job="guard")
+        current = curate.get(b["id"])
+        if not current or current["status"] != "active" or curate.evidence_version(current) != version:
+            continue
         if not res.get("enforceable"):
-            checked[b["id"]] = {"reason": "not_enforceable", "when": b.get("when"), "then": b.get("then"), "ts": text.now()}
+            checked[b["id"]] = {"reason": "not_enforceable", "version": version, "ts": text.now()}
             checked_dirty = True
             continue
         try:
-            rx = re.compile(res["regex"])
-        except re.error:
+            verify = _replay(current, res, pos)
+        except (re.error, TypeError, KeyError):
             continue
-        hits = sum(bool(rx.search(c)) for c in pos)
-        fp = sum(bool(rx.search(c)) for c in neg)
-        if not hits or (neg and fp / len(neg) > FP_MAX):
-            checked[b["id"]] = {"reason": "replay_failed", "when": b.get("when"), "then": b.get("then"), "ts": text.now()}
+        hits, fp, n = verify["replay_hits"], verify["fp"], verify["fp_n"]
+        if not n:
+            continue
+        if not hits or fp / n > FP_MAX:
+            checked[b["id"]] = {"reason": "replay_failed", "version": version, "ts": text.now()}
             checked_dirty = True
             continue  # must catch the real violation and stay quiet elsewhere
-        g = {"id": text.short_id("g", b["id"]), "bullet": b["id"], "regex": res["regex"], "unless_prompt": res.get("unless_prompt", ""),
-             "message": "honey guard: " + text.redact(res["message"], 200) + f" ({b['id']})", "action": res["action"], "status": "proposed",
-             "verify": {"replay_hits": hits, "replay_n": len(pos), "fp": fp, "fp_n": len(neg)}, "fired": 0, "created": text.now()}
+        g = {"id": text.short_id("g"), "bullet": b["id"], "version": version,
+             "regex": res["regex"], "unless_prompt": res.get("unless_prompt", ""),
+             "message": "honey guard: " + text.redact(res["message"], 200) + f" ({b['id']})", "action": "warn", "status": "proposed",
+             "verify": verify, "fired": 0, "created": text.now()}
         gs = load() + [g]
         save(gs, checked)
         checked_dirty = False
         p = review.add(3, "guard", f"Enforce rule {b['id']} as a {g['action']} guard: {b['then'][:50]}",
-                       f"Violated {b['violations']}× after activation. Guard matched {hits}/{len(pos)} replayed commands, {fp}/{len(neg)} elsewhere.",
+                       f"Violated {b['violations']}× after activation. Guard matched {hits}/{len(pos)} replayed commands, {fp}/{n} elsewhere.",
                        f"Activate guard {g['id']}: /{g['regex']}/" + (f" unless the prompt matches /{g['unless_prompt']}/" if g["unless_prompt"] else ""),
-                       b.get("evidence", [])[-2:], "guard:" + b["id"])
+                       evidence[-2:], "guard:" + version)
         p["guard"] = g["id"]
         store.write_json(paths.path("proposals", p["id"] + ".json"), p)
         out.append(p)
@@ -128,6 +191,9 @@ def propose_all() -> list:
 
 
 def set_status(gid: str, status: str) -> None:
+    if status == "active":
+        activate(gid)
+        return
     gs = load()
     for g in gs:
         if g["id"] == gid:
@@ -142,6 +208,11 @@ def activate(gid: str) -> str:
     if len(matches) != 1:
         raise ValueError(f"guard {gid} was not found uniquely")
     g = matches[0]
+    if g.get("bullet"):
+        from honey.rsi import curate
+        source = curate.get(g["bullet"])
+        if not source or source.get("status") != "active" or g.get("version") != curate.evidence_version(source):
+            raise ValueError("guard replay missing or outdated")
     if g.get("action") not in ("warn", "block") or not isinstance(g.get("message"), str) or not g["message"].strip():
         raise ValueError("guard must have an action and message")
     for field in ("regex", "unless_prompt"):
@@ -156,6 +227,13 @@ def activate(gid: str) -> str:
     hits, fp, n = v.get("replay_hits"), v.get("fp"), v.get("fp_n")
     if (any(type(x) is not int for x in (hits, fp, n)) or hits <= 0 or n <= 0 or fp < 0 or fp > n or fp / n > FP_MAX):
         raise ValueError("guard lacks passing replay and false-positive evidence")
+    if g.get("bullet"):
+        _, pos = _positives(source)
+        fresh = _replay(source, g, pos)
+        if (not fresh["replay_hits"] or not fresh["fp_n"] or fresh["fp"] / fresh["fp_n"] > FP_MAX
+                or fresh["replay_n"] != v.get("replay_n")):
+            raise ValueError("guard no longer passes replay")
+        g["verify"] = fresh
     g.update(status="active", activated=text.now())
     save(gs)
     return f"activated guard {gid}"

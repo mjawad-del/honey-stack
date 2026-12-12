@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import contextlib
+from contextvars import ContextVar
 import json
 import os
 import time
@@ -160,6 +161,61 @@ def lock(blocking=True, timeout=None):
             filelock.unlock(fd)
     finally:
         os.close(fd)
+
+
+_job = ContextVar("rsi_job", default=None)
+
+
+@contextlib.contextmanager
+def job_lock(blocking=True):
+    """One owner of queue and remote effects, allowing short ledger writes during I/O.
+
+    A competing detached job skips the pass. Interactive work reports contention
+    instead of waiting for a provider. Both OS locks are released on a crash.
+    """
+    from honey import filelock
+    if _job.get() is not None:
+        if blocking:
+            raise SystemExit("RSI job in progress. Retry after it finishes.")
+        yield False
+        return
+    with contextlib.ExitStack() as local:
+        if not local.enter_context(lock(blocking=blocking)):
+            yield False
+            return
+        ensure_dir(paths.path("state"))
+        fd = os.open(paths.path("state", "job.lock"), os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            if not filelock.try_lock(fd):
+                local.close()
+                if blocking:
+                    raise SystemExit("RSI job in progress. Retry after it finishes.")
+                yield False
+                return
+            token = _job.set(local)
+            try:
+                yield True
+            finally:
+                _job.reset(token)
+                filelock.unlock(fd)
+        finally:
+            os.close(fd)
+
+
+@contextlib.contextmanager
+def unlocked():
+    """Drop only the ledger lock, never the job claim. Recheck inputs on return."""
+    local = _job.get()
+    if local is None:
+        yield
+        return
+    local.close()
+    token = _job.set(None)
+    try:
+        yield
+    finally:
+        _job.reset(token)
+        local.enter_context(lock())
 
 
 GITIGNORE = "events/\nstate/\ndigests/\ncache/\nlogs/\nbackups/\n.lock\n.tmp-*\n"

@@ -33,6 +33,19 @@ class Ctx:
 
 
 def _init_state(ctx) -> None:
+    cwd = ctx.payload.get("cwd")
+    if ctx.event in ("SessionStart", "UserPromptSubmit") and isinstance(cwd, str) and os.path.isabs(cwd):
+        from honey.hashing import sha256
+        location = sha256(os.path.realpath(cwd).encode()).hexdigest()[:24]
+        if ctx.event == "SessionStart" or ctx.state.get("project_cwd") != location:
+            project = paths.project_slug(cwd)
+            if ctx.state.get("project") and project != ctx.state["project"]:
+                # A host can reopen a session elsewhere. Carry preferences, never the prior task or brief.
+                keep = ("mode", "voice", "scope", "process", "off", "rsi_off", "delusional", "delusional_auto", "health",
+                        "turn", "agent", "started", "holdout")
+                ctx.state = {key: ctx.state[key] for key in keep if key in ctx.state}
+            ctx.state.update(project=project, project_cwd=location)
+            ctx.dirty = True
     if "started" in ctx.state:
         mode = modes.selected(ctx.state, modes.defaults()["mode"])
         if ctx.state.get("mode") != mode or any(key in ctx.state for key in ("scope", "process", "voice")):
@@ -44,7 +57,7 @@ def _init_state(ctx) -> None:
     for key, value in modes.defaults().items():
         ctx.state.setdefault(key, value)
     ctx.state.update(started=text.now(), turn=0, agent=ctx.agent,
-                     project=paths.project_slug(ctx.payload.get("cwd", "")))
+                     project=ctx.state.get("project") or paths.project_slug(ctx.payload.get("cwd", "")))
     ctx.dirty = True
 
 
@@ -56,12 +69,14 @@ def session_start(ctx) -> dict:
     from honey.rsi import review
     _init_state(ctx)
     src = ctx.payload.get("source", "startup")
-    if src == "startup" or "brief" not in ctx.state:
+    if src == "startup" or "holdout" not in ctx.state:
         cfg = store.read_json(paths.path("config.json"), {}) or {}
         rate = float((cfg.get("autonomy") or {}).get("holdout_rate", 0) or 0)
         ctx.state["holdout"] = bool(rate) and random.random() < rate  # causal check: some sessions get no brief
-        ctx.state["brief"], ctx.state["brief_ids"] = ("", []) if ctx.state["holdout"] else curate.brief(ctx.agent, ctx.state["project"])
-        ctx.dirty = True
+    # Preserve the holdout assignment, re-evaluate scope and withdrawals on every resume.
+    withheld = ctx.state.get("off") or ctx.state.get("rsi_off") or ctx.state["holdout"]
+    ctx.state["brief"], ctx.state["brief_ids"] = ("", []) if withheld else curate.brief(ctx.agent, ctx.state["project"])
+    ctx.dirty = True
     observe.record(ctx, "start", src=src, model=ctx.payload.get("model"), proj=ctx.state.get("project"),
                    holdout=ctx.state.get("holdout") or None,
                    delusional=True if ctx.state.get("delusional") else None,
@@ -80,7 +95,7 @@ def session_start(ctx) -> dict:
             body += "\n\n" + restated
     parts = [body]
     if ctx.state.get("brief"):
-        parts.append(ctx.state["brief"])  # frozen per session: byte-identical on resume/compact (prompt cache)
+        parts.append(ctx.state["brief"])
     notice = review.notice()
     if notice:
         parts.append(notice)
@@ -91,6 +106,10 @@ def session_start(ctx) -> dict:
     automated = automatic.start(ctx)
     if automated:
         parts.append(automated)
+    from honey import runbook
+    guidance = runbook.hint(ctx)
+    if guidance:
+        parts.append(guidance)
     out = "\n\n".join(parts)
     observe.record(ctx, "inject", by="honey", hook="SessionStart", chars=len(out),
                    ids=ctx.state.get("brief_ids") or None)
@@ -207,11 +226,12 @@ def user_prompt(ctx) -> dict:
     ctx.dirty = True
     ctx.state["last_prompt"] = text.redact(prompt, 300)
     sig = signals.classify(prompt) if org == "user" else []
-    observe.user_prompt(ctx, prompt, sig)
+    previous_task = (ctx.state.get("task") or {}).get("id")
     from honey import automatic
     resumed, recovered = automatic.recover(ctx, prompt) if org == 'user' else (False, '')
     if not resumed:
         tasks.advance(ctx, prompt)
+    observe.user_prompt(ctx, prompt, sig, previous_task=previous_task)
     current_task_id = (ctx.state.get("task") or {}).get("id")
     if ctx.state.get("delusional_baseline_task") != current_task_id:
         ctx.state["delusional_baseline"] = False
@@ -251,6 +271,10 @@ def user_prompt(ctx) -> dict:
         automated = automatic.on_prompt(ctx, prompt)
         if automated:
             out.append(automated)
+        from honey import runbook
+        guidance = runbook.hint(ctx, prompt)
+        if guidance:
+            out.append(guidance)
         out.extend(intent.on_prompt(ctx, prompt, sig))
         rules = _matching_rules(ctx, prompt)
         if rules:
@@ -326,7 +350,8 @@ def pre_tool(ctx) -> dict:
     reason, sev = guard.check(cmd, event.get('cwd') or ctx.payload.get('cwd'))
     if not reason:
         from honey.rsi import guards as learned
-        msg, action = learned.check(cmd if isinstance(cmd, str) else str(cmd), ctx.state.get("last_prompt", ""))
+        msg, action = learned.check(cmd if isinstance(cmd, str) else str(cmd), ctx.state.get("last_prompt", ""),
+                                    agent=ctx.agent, project=ctx.state.get("project", ""))
         if not msg:
             return {}
         if not ctx.sub:
@@ -367,8 +392,8 @@ def post_tool(ctx) -> dict:
     is_patch = "*** Begin Patch" in (event.get('command') or '')[:200000]
     out = {}
     if event['kind'] == 'edit' or is_patch or tasks.mutation(event):
-        _init_state(ctx)
         if not ctx.sub:
+            _init_state(ctx)
             ctx.state["edited"] = True
             ctx.dirty = True
         from honey import secrets
@@ -386,7 +411,10 @@ def post_tool(ctx) -> dict:
                 ctx.state["delusional_baseline"] = True
                 ctx.state["delusional_baseline_task"] = (ctx.state.get("task") or {}).get("id")
         _settle(ctx)
-        if not codex_outcomes.defer(ctx, event):
+        if codex_outcomes.defer(ctx, event):
+            # A post-only event still starts a pending attempt. Metrics wait for the actual result.
+            tasks.record_tool(ctx, event)
+        else:
             _record_tool(ctx, event)
         ctx.dirty = True
         if tool == "Skill" and isinstance(ti, dict) and not out:
@@ -475,10 +503,21 @@ def handle(agent: str, payload: dict) -> dict:
     file = paths.path('state', 'sessions', paths.session_key(agent, payload.get('session_id', '')) + '.json')
     with store.session_lock(file):
         ctx = Ctx(agent, payload)
+        if ctx.sub:
+            if ctx.event in ('PostToolUse', 'PostToolUseFailure'):
+                tasks.child_mutation(ctx, tool_events.normalize(payload))
+            elif ctx.event not in ('PreToolUse', 'SubagentStart'):
+                return {}  # Child prompts and turnover must never replace the parent's contract.
         health.record(ctx)
-        out = HANDLERS.get(ctx.event, passive)(ctx)
-        if ctx.dirty:
-            store.write_json(ctx.state_file, ctx.state)
+        try:
+            out = HANDLERS.get(ctx.event, passive)(ctx)
+            if ctx.dirty:
+                store.write_json(ctx.state_file, ctx.state)
+        except Exception:
+            if hasattr(ctx, 'claim_undo'):
+                from honey import automatic
+                automatic.release_failed_claim(ctx)
+            raise
         return out or {}
 
 

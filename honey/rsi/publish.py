@@ -1,6 +1,7 @@
 """Publish suggestion issues and applied skill PRs, excluding private evidence."""
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
@@ -11,9 +12,19 @@ from honey import paths
 from honey.rsi import review, store, text
 
 
+class ChangedInputs(ValueError):
+    """The previous authorization or queue snapshot cannot be reused."""
+
+
 def command(args, *, env=None, input=None):
-    result = subprocess.run(args, cwd=paths.source_repo(), env=env, input=input,
-                            capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    remote = args[0] == 'gh' or args[1] in ('ls-remote', 'fetch', 'push')
+    before = config() if remote else None
+    root = paths.source_repo()
+    with store.unlocked() if remote else contextlib.nullcontext():
+        result = subprocess.run(args, cwd=root, env=env, input=input,
+                                capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=120)
+    if remote and (config() != before or paths.source_repo() != root):
+        raise ChangedInputs('Publication settings or source changed during a remote call')
     if result.returncode:
         raise RuntimeError(text.redact(result.stderr.strip(), 300) or 'Publication command failed')
     return result.stdout.strip()
@@ -43,6 +54,16 @@ def config():
     return (store.read_json(paths.path('config.json'), {}) or {}).get('rsi', {}).get('publish', {})
 
 
+def require_current(settings, proposal=None, parents=None):
+    """After slow reads, verify the authority and the affected records under lock."""
+    if not settings.get('enabled') or config() != settings:
+        raise ChangedInputs('Publication settings changed during the job')
+    if proposal is not None:
+        for row in [proposal, *(parents or {}).get(proposal['id'], [])]:
+            if store.read_json(paths.path('proposals', paths.safe_id(row['id']) + '.json')) != row:
+                raise ChangedInputs('Proposal changed during the job')
+
+
 def configure(action):
     cfg = store.read_json(paths.path('config.json'), {}) or {}
     settings = cfg.setdefault('rsi', {}).setdefault('publish', {})
@@ -51,6 +72,10 @@ def configure(action):
         details = json.loads(gh('repo', 'view', repo, '--json', 'nameWithOwner,defaultBranchRef'))
         if details['nameWithOwner'].lower() != repo.lower():
             raise ValueError('GitHub repository does not match origin')
+        cfg = store.read_json(paths.path('config.json'), {}) or {}
+        if cfg.setdefault('rsi', {}).get('publish', {}) != settings:
+            raise ChangedInputs('Publication settings changed during configuration')
+        settings = cfg['rsi'].setdefault('publish', {})
         settings.update(enabled=True, suggestions=True, repository=repo, base=details['defaultBranchRef']['name'])
         if action == 'automatic':
             settings['auto_merge'] = True
@@ -77,7 +102,7 @@ def public_text(value, limit):
     return value.replace('@', '(at)')
 
 
-def reconcile(settings=None):
+def reconcile(settings=None, *, proposals=None):
     """Read exact published issues; closure retires a suggestion, never applies it.
 
     Caller owns the RSI lock. Only closures made here may be reopened here;
@@ -87,9 +112,9 @@ def reconcile(settings=None):
     result = {'closed': [], 'reopened': [], 'blocked': []}
     if not settings.get('enabled'):
         return result
-    proposals = [p for p in review.all_proposals()
+    proposals = [p for p in (review.all_proposals() if proposals is None else proposals)
                  if (p.get('github_issue') or {}).get('state') == 'published'
-                 and (p.get('status') == 'pending' or
+                 and (p.get('status') in ('pending', 'covered') or
                       p.get('status') == 'applied' and p.get('decision_source') == 'automatic' or
                       p.get('status') == 'closed' and p.get('decision_source') == 'github_issue')]
     if not proposals:
@@ -105,6 +130,7 @@ def reconcile(settings=None):
     except Exception as exc:
         issues, error = [], text.redact(str(exc), 300)
     for proposal in proposals:
+        require_current(settings, proposal)
         link = proposal['github_issue']
         try:
             if error:
@@ -122,12 +148,12 @@ def reconcile(settings=None):
                 raise ValueError('Suggestion issue has an unknown state')
             link.update(remote_state=state, state_reason=issue.get('state_reason'), checked_at=text.now())
             link.pop('reconciliation_error', None)
-            if state == 'closed' and proposal['status'] == 'pending':
+            if state == 'closed' and proposal['status'] in ('pending', 'covered'):
                 link['closure'] = {'state_reason': issue.get('state_reason'), 'observed_at': text.now()}
                 proposal.update(status='closed', decision_source='github_issue', decided=text.now())
                 result['closed'].append(proposal['id'])
             elif state == 'open' and proposal['status'] == 'closed':
-                proposal.update(status='pending', decided=None)
+                proposal.update(status='covered' if proposal.get('coverage') else 'pending', decided=None)
                 proposal.pop('decision_source', None)
                 result['reopened'].append(proposal['id'])
         except Exception as exc:
@@ -140,13 +166,13 @@ def reconcile(settings=None):
 DUPLICATE_SIMILARITY = 0.5  # title overlap at which a new suggestion joins an open issue (#92/#93 scored 0.6)
 
 
-def _open_skill_new_twin(proposal):
+def _open_skill_new_twin(proposal, proposals):
     """Another locally-known open published skill_new issue for overlapping keywords, else None."""
     stems = text.stem_tokens(proposal.get('title', '') + ' ' + ' '.join(
         e.get('q', '') for e in (proposal.get('evidence') or [])[:3] if isinstance(e, dict)))
     if not stems:
         return None
-    for other in review.all_proposals():
+    for other in proposals:
         if other.get('id') == proposal.get('id') or other.get('type') != 'skill_new':
             continue
         issue = other.get('github_issue') or {}
@@ -170,20 +196,24 @@ def _open_twin(proposal, issues):
     return None
 
 
-def suggestions(settings):
+def suggestions(settings, *, proposals=None):
     result = {'published': [], 'blocked': []}
-    reconciled = reconcile(settings)
+    proposals = review.all_proposals() if proposals is None else proposals
+    reconciled = reconcile(settings, proposals=proposals)
     if any(reconciled.values()):
         result['reconciled'] = reconciled
     if not settings.get('suggestions'):
         return result
-    from honey.rsi import curate
-    pending = [p for p in review.pending() if p.get('type') in ('toolkit_fix', 'skill_new', 'upstream_port')
+    from honey.rsi import coach, curate
+    demand, _ = coach.assess_demand(proposals, save=True)
+    pending = [p for p in review.pending(proposals) if p.get('type') in ('toolkit_fix', 'skill_new', 'upstream_port')
+               and (p.get('type') != 'skill_new' or p['id'] in demand)
                and (p.get('github_issue') or {}).get('state') not in ('published', 'duplicate', 'local')]
     pending.sort(key=lambda p: (p.get('github_issue') or {}).get('updated', ''))
     issues = None
     for proposal in pending[:20]:
         try:
+            require_current(settings, proposal)
             repo = settings['repository']
             if repository().lower() != repo.lower():
                 raise ValueError('Publication origin changed; enable publication again to confirm it')
@@ -196,6 +226,9 @@ def suggestions(settings):
                                      f'repos/{repo}/issues?state=all&per_page=100'))
                 issues = [{'title': issue['title'], 'url': issue['html_url'], 'state': issue.get('state', 'open')}
                           for page in pages for issue in page if 'pull_request' not in issue]
+            require_current(settings, proposal)
+            if proposal['type'] == 'skill_new' and proposal['id'] not in coach.assess_demand([proposal], save=True)[0]:
+                continue
             prefix = 'RSI ' + proposal['id'] + ': '
             found = [issue for issue in issues if issue['title'].startswith(prefix)]
             if len(found) > 1:
@@ -207,7 +240,7 @@ def suggestions(settings):
                 save(proposal)
                 continue
             twin = None if found else (
-                _open_skill_new_twin(proposal) if proposal.get('type') == 'skill_new' else _open_twin(proposal, issues))
+                _open_skill_new_twin(proposal, proposals) if proposal.get('type') == 'skill_new' else _open_twin(proposal, issues))
             if twin:
                 proposal['github_issue'] = {'state': 'duplicate', 'repository': repo, 'url': twin['url'],
                                             'updated': text.now()}
@@ -231,6 +264,7 @@ def suggestions(settings):
                     file = os.path.join(directory, 'body.md')
                     store.write_text(file, body)
                     url = gh('issue', 'create', '--repo', repo, '--title', title, '--body-file', file)
+                require_current(settings, proposal)
                 issues.append({'title': title, 'url': url})
             if not re.fullmatch(r'https://github\.com/' + re.escape(repo) + r'/issues/[0-9]+', url, re.I):
                 raise ValueError('Suggestion issue URL does not match the configured repository')
@@ -239,18 +273,19 @@ def suggestions(settings):
             result['published'].append({'id': proposal['id'], 'url': url})
         except Exception as exc:
             error = text.redact(str(exc), 300)
-            proposal.setdefault('github_issue', {}).update(state='blocked', error=error, updated=text.now())
-            save(proposal)
+            if not isinstance(exc, ChangedInputs):
+                proposal.setdefault('github_issue', {}).update(state='blocked', error=error, updated=text.now())
+                save(proposal)
             result['blocked'].append({'id': proposal['id'], 'reason': error})
     if result['published']:
-        refreshed = reconcile(settings)
+        refreshed = reconcile(settings, proposals=proposals)
         if any(refreshed.values()):
             for key, values in refreshed.items():
                 result.setdefault('reconciled', {'closed': [], 'reopened': [], 'blocked': []})[key].extend(values)
     return result
 
 
-def prepare(proposal, settings):
+def prepare(proposal, settings, existing=None):
     """Build a public commit from the remote base and a single validated blob."""
     from honey.rsi import patch
     skill = proposal.get('skill', '')
@@ -272,8 +307,13 @@ def prepare(proposal, settings):
         raise ValueError('Publication requires a single-parent evaluated patch')
     base = settings['base']
     git('check-ref-format', 'refs/heads/' + base)
-    git('fetch', '--no-tags', 'origin', 'refs/heads/' + base)
-    base_sha = git('rev-parse', 'FETCH_HEAD')
+    if existing:
+        base_sha = existing['base_sha']
+        if not re.fullmatch(r'[0-9a-f]{40,64}', base_sha):
+            raise ValueError('Invalid saved publication base')
+    else:
+        git('fetch', '--no-tags', 'origin', 'refs/heads/' + base)
+        base_sha = git('rev-parse', 'FETCH_HEAD')
     if git('diff', '--name-only', base_sha, parents[1], '--', *patch.RUNTIME_SURFACE):
         raise ValueError('Remote runtime differs from evaluation baseline; re-evaluate first')
     target = f'skills/{skill}/SKILL.md'
@@ -288,45 +328,89 @@ def prepare(proposal, settings):
         git('read-tree', base_sha, env=env)
         git('update-index', '--add', '--cacheinfo', '100644', entry[2], target, env=env)
         tree = git('write-tree', env=env)
-        public_sha = git('commit-tree', tree, '-p', base_sha,
-                         input=f'fix(skills): improve {skill} workflow\n')
+        title = f'fix(skills): improve {skill} workflow'
+        if existing:
+            # Rebuild the permitted tree. A saved SHA alone proves neither
+            # its contents, its history nor the absence of private messages.
+            public_sha = existing['sha']
+            if (not re.fullmatch(r'[0-9a-f]{40,64}', public_sha)
+                    or git('rev-list', '--parents', '-n', '1', public_sha).split() != [public_sha, base_sha]
+                    or git('rev-parse', public_sha + '^{tree}') != tree
+                    or git('log', '-1', '--format=%B', public_sha) != title):
+                raise ValueError('Saved publication differs from the verified public commit')
+            return existing
+        public_sha = git('commit-tree', tree, '-p', base_sha, input=title + '\n')
     return {'state': 'prepared', 'sha': public_sha, 'source_sha': sha, 'base_sha': base_sha,
             'branch': 'rsi/publish-' + paths.safe_id(proposal['id']),
             'repository': settings['repository'], 'base': base, 'updated': text.now()}
 
 
-def publish(proposal, settings):
-    remote_block = review.remote_block_reason(proposal)
+def _matching_pr(prs, state):
+    """A head name can also exist in forks, on another base, or in closed PRs."""
+    if not isinstance(prs, list) or len(prs) != 1 or not isinstance(prs[0], dict):
+        raise ValueError('Publication PR is missing or ambiguous')
+    pr = prs[0]
+    repo = state['repository']
+    owner = (pr.get('headRepositoryOwner') or {}).get('login', '')
+    name = (pr.get('headRepository') or {}).get('name', '')
+    if (pr.get('state') not in ('OPEN', 'MERGED') or pr.get('isDraft') is not False
+            or pr.get('headRefOid') != state['sha'] or pr.get('headRefName') != state['branch']
+            or pr.get('baseRefName') != state['base'] or pr.get('isCrossRepository') is not False
+            or f'{owner}/{name}'.lower() != repo.lower()
+            or not re.fullmatch(r'https://github\.com/' + re.escape(repo) + r'/pull/[1-9][0-9]*', pr.get('url', ''), re.I)):
+        raise ValueError('Publication PR is closed, a draft or has a different repository, head, base or URL')
+    return pr
+
+
+def publish(proposal, settings, parents=None):
+    require_current(settings, proposal, parents)
+    remote_block = review.remote_block_reason(proposal, parents)
     if remote_block:
         raise ValueError(remote_block)
     if repository().lower() != settings['repository'].lower():
         raise ValueError('Publication origin changed; enable publication again to confirm it')
     state = proposal.get('publication') or {}
-    if not state.get('sha'):
+    retry = bool(state.get('sha'))
+    if not retry:
         state = prepare(proposal, settings)
+        require_current(settings, proposal, parents)
         proposal['publication'] = state
         save(proposal)  # Persist the exact commit before any network write.
     if (state['source_sha'] != proposal.get('patch_sha') or
             any(state[key] != settings[key] for key in ('repository', 'base'))):
         raise ValueError('Publication target or evaluated commit changed')
     branch, sha, repo = state['branch'], state['sha'], state['repository']
-    args = ('pr', 'list', '--repo', repo, '--head', branch, '--base', state['base'],
-            '--state', 'all', '--json', 'url,headRefOid,state')
+    if branch != 'rsi/publish-' + paths.safe_id(proposal['id']):
+        raise ValueError('Publication branch does not match the proposal')
+    args = ('pr', 'list', '--repo', repo, '--head', branch, '--state', 'all', '--json',
+            'url,headRefOid,headRefName,headRepositoryOwner,headRepository,baseRefName,isCrossRepository,isDraft,state')
     prs = json.loads(gh(*args))
-    if prs and (len(prs) != 1 or prs[0]['headRefOid'] != sha or prs[0]['state'] not in ('OPEN', 'MERGED')):
-        raise ValueError('Publication PR is closed, ambiguous or has a different head')
+    require_current(settings, proposal, parents)
+    if prs != []:
+        _matching_pr(prs, state)
     if prs and prs[0]['state'] == 'MERGED':
         state.update(state='published', url=prs[0]['url'], updated=text.now())
         state.pop('error', None)
         save(proposal)
         return {'id': proposal['id'], 'url': state['url'], 'sha': sha}
-    remote = git('ls-remote', '--heads', 'origin', 'refs/heads/' + branch).split()
-    if remote and remote[0] != sha:
+    if retry:
+        prepare(proposal, settings, existing=state)
+    head_ref, base_ref = 'refs/heads/' + branch, 'refs/heads/' + state['base']
+    refs = {ref: oid for oid, ref in (line.split() for line in git(
+        'ls-remote', '--heads', 'origin', head_ref, base_ref).splitlines())}
+    if refs.get(base_ref) != state['base_sha']:
+        raise ValueError('Publication base changed since preparation')
+    if head_ref in refs and refs[head_ref] != sha:
         raise ValueError('Publication branch changed remotely; refusing to overwrite it')
-    git('push', 'origin', sha + ':refs/heads/' + branch)
-    remote = git('ls-remote', '--heads', 'origin', 'refs/heads/' + branch).split()
+    if repository().lower() != repo.lower():
+        raise ChangedInputs('Publication origin changed during preparation')
+    require_current(settings, proposal, parents)
+    if head_ref not in refs:
+        git('push', 'origin', sha + ':' + head_ref)
+    remote = git('ls-remote', '--heads', 'origin', head_ref).split()
     if not remote or remote[0] != sha:
         raise ValueError('Published head could not be verified')
+    require_current(settings, proposal, parents)
     if not prs:
         # Only fixed metadata is sent; rationale, evidence and generated evals stay local.
         with tempfile.TemporaryDirectory(prefix='honey-pr-') as directory:
@@ -334,11 +418,12 @@ def publish(proposal, settings):
             store.write_text(body, 'Updates one skill after local regression evaluation and successful plugin sync.\n\n'
                              'Only the skill file is published. Private session evidence and generated evaluation '
                              'prompts remain local. Local evaluation does not replace repository CI or review.\n')
-            gh('pr', 'create', '--repo', repo, '--base', state['base'], '--head', branch,
-               '--title', 'fix(skills): improve ' + proposal['skill'] + ' workflow', '--body-file', body)
+            created = gh('pr', 'create', '--repo', repo, '--base', state['base'], '--head', branch,
+                         '--title', 'fix(skills): improve ' + proposal['skill'] + ' workflow', '--body-file', body)
         prs = json.loads(gh(*args))
-    if len(prs) != 1 or prs[0]['headRefOid'] != sha or prs[0]['state'] not in ('OPEN', 'MERGED'):
-        raise ValueError('Publication PR is closed, ambiguous or has a different head')
+        if _matching_pr(prs, state)['url'] != created:
+            raise ValueError('Publication PR URL does not match the created pull request')
+        require_current(settings, proposal, parents)
     state.update(state='published', url=prs[0]['url'], updated=text.now())
     state.pop('error', None)
     save(proposal)
@@ -350,20 +435,23 @@ def run(include_patches=True, suggestion_result=None):
     settings = config()
     if not settings.get('enabled'):
         return {'skipped': 'publication disabled'}
-    result = {'published': [], 'blocked': [],
-              'suggestions': suggestions(settings) if suggestion_result is None else suggestion_result}
-    pending = [p for p in review.all_proposals() if p.get('type') == 'skill_patch'
+    proposals = review.all_proposals()
+    result = {'published': [], 'blocked': [], 'suggestions': (
+        suggestions(settings, proposals=proposals) if suggestion_result is None else suggestion_result)}
+    parents = review.parent_index(proposals)
+    pending = [p for p in proposals if p.get('type') == 'skill_patch'
                and p.get('status') == 'applied' and (p.get('publication') or {}).get('state') != 'published']
     pending.sort(key=lambda p: (p.get('publication') or {}).get('updated', ''))
     for proposal in pending[:20] if include_patches else []:
         try:
-            result['published'].append(publish(proposal, settings))
+            result['published'].append(publish(proposal, settings, parents))
         except Exception as exc:
             error = text.redact(str(exc), 300)
-            proposal.setdefault('publication', {}).update(state='blocked', error=error, updated=text.now())
-            save(proposal)
+            if not isinstance(exc, ChangedInputs):
+                proposal.setdefault('publication', {}).update(state='blocked', error=error, updated=text.now())
+                save(proposal)
             result['blocked'].append({'id': proposal['id'], 'reason': error})
-    if include_patches and settings.get('auto_merge'):
+    if include_patches and settings.get('auto_merge') and settings == config():
         from honey.rsi import delivery
         result['delivery'] = delivery.run(settings)
     store.write_json(paths.path('state', 'publication-last.json'), dict(result, ts=text.now()))

@@ -86,7 +86,8 @@ assert len(led) == 1 and led[0]["status"] == "active" and len(led[0]["sessions"]
 out = hook("claude", {"session_id": "a3", "cwd": "/tmp", "hook_event_name": "SessionStart", "source": "startup"})
 assert "push only; do not open a PR unless asked" in out["hookSpecificOutput"]["additionalContext"]
 sc = json.load(open(os.path.join(H, "scorecards.json"), encoding="utf-8"))
-assert sc["ship"]["inv_model"] == 2 and sc["ship"]["neg"] == 2 and sc["ship"]["failed"] == 2, sc["ship"]
+assert sc["ship"]["inv_model"] == 2 and sc["ship"]["neg"] + sc["ship"]["failed"] == 2, sc["ship"]
+assert len(sc["ship"]["skill_sha"]) == 64, sc["ship"]  # one outcome per turn, attributed to the invoked revision
 prof = json.load(open(os.path.join(H, "profile.json"), encoding="utf-8"))
 assert prof["domains"]["git-delivery"]["repeating"] == 2
 wk = next(iter(prof["weekly"].values()))

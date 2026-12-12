@@ -11,11 +11,12 @@ from honey.hashing import sha256
 from honey.rsi import store, text
 
 MAX_SCOPES = 8
+MAX_ROTATED = 256
 MAX_BYTES = 4 * 1024 * 1024
+CLAIM_SECONDS = 15 * 60
 BOUNDARIES = {'Stop', 'PreCompact', 'PostCompact', 'Interrupt', 'SessionEnd'}
-CONTINUE = re.compile(r'^\s*(?:please\s+)?(?:continue|resume|carry on|pick up where we left off|'
-                      r'(?:continue|resume) (?:the |our )?(?:previous task|work|task))\s*[.!?]?\s*$', re.I)
 ENTRY_FIELDS = {'agent', 'session_id', 'task_id', 'scope', 'updated_at', 'event', 'event_count', 'unfinished'}
+ADOPTED_FIELDS = ENTRY_FIELDS | {'origin_task', 'generation'}
 
 
 def _state(ctx):
@@ -164,37 +165,101 @@ def _read(file, fd, key):
     try:
         record = local.read_object(file, MAX_BYTES, no_links=True, dir_fd=fd)
     except FileNotFoundError:
-        return []
-    if (set(record) != {'schema_version', 'workspace', 'scopes'} or
+        return [], []
+    rotated = record.get('rotated', [])
+    if (set(record) - {'rotated'} != {'schema_version', 'workspace', 'scopes'} or
+            not isinstance(rotated, list) or len(rotated) > MAX_ROTATED or
+            any(not isinstance(v, str) or not re.fullmatch(r'[a-f0-9]{64}', v) for v in rotated) or
             type(record['schema_version']) is not int or record['schema_version'] != 1 or
             record['workspace'] != key or not isinstance(record['scopes'], list) or
             len(record['scopes']) > MAX_SCOPES):
         raise ValueError('invalid automatic recovery record')
-    return _validate_rows(record['scopes'])
+    return _validate_rows(record['scopes']), rotated
+
+
+def _owner_key(row):
+    """Only an owner displaced by rotation gets a receipt. A transfer issues none."""
+    fields = ('agent', 'session_id', 'task_id', 'origin_task', 'generation')
+    return sha256(json.dumps([row.get(k) for k in fields]).encode()).hexdigest()
+
+
+def owns(state):
+    """Check the last atomically published owner without taking a second lock or creating storage."""
+    task, info = state['task'], state['automation']
+    try:
+        _, key = _workspace(task.get('cwd'))
+        with checkpoints._directory(key, False, bucket='workflows') as (path, fd):
+            rows, rotated = _read(_filename(path, fd, 'recovery.json'), fd, key)
+    except (OSError, ValueError, RecursionError):
+        return False
+    adopted = info.get('resumed_task') == task['id']
+    identity = dict(agent=state.get('agent'), session_id=info.get('owner_session'), task_id=task['id'])
+    if adopted:
+        identity.update(origin_task=info.get('origin_task'), generation=info.get('generation'))
+    if _owner_key(identity) in rotated:
+        return True
+    return any(row['task_id'] == task['id'] and row['agent'] == state.get('agent', row['agent'])
+               and row['session_id'] == info.get('owner_session', row['session_id'])
+               and (not adopted or row.get('generation') == info.get('generation')
+                    and row.get('origin_task') == info.get('origin_task')) for row in rows)
 
 
 def _validate_rows(rows):
-    owners = set()
+    owners, origins = set(), set()
     for row in rows:
-        if (not isinstance(row, dict) or set(row) != ENTRY_FIELDS or row['agent'] not in ('claude', 'codex') or
+        if (not isinstance(row, dict) or set(row) not in (ENTRY_FIELDS, ADOPTED_FIELDS) or row['agent'] not in ('claude', 'codex') or
                 not isinstance(row['session_id'], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,80}', row['session_id']) or
                 not isinstance(row['task_id'], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', row['task_id']) or
                 type(row['updated_at']) not in (float, int) or not 0 <= row['updated_at'] <= 10 ** 12 or
                 type(row['event_count']) is not int or not 0 <= row['event_count'] <= 10 ** 9 or
                 row['event'] not in tuple(BOUNDARIES) + ('UserPromptSubmit',) or type(row['unfinished']) is not bool):
             raise ValueError('invalid automatic recovery scope metadata')
+        if ('origin_task' in row and
+                (not isinstance(row['origin_task'], str) or not re.fullmatch(r'[A-Za-z0-9_-]{1,100}', row['origin_task'])
+                 or type(row['generation']) is not int or not 1 <= row['generation'] <= 10 ** 9)):
+            raise ValueError('invalid automatic recovery ownership')
         row['scope'] = scope.validate(row['scope'])
         owner = row['agent'], row['session_id']
-        if owner in owners:
+        origin = row['agent'], row.get('origin_task', row['task_id'])
+        if owner in owners or origin in origins:
             raise ValueError('duplicate automatic recovery session')
         owners.add(owner)
+        origins.add(origin)
     return rows
 
 
-def _write(file, fd, key, rows):
+def _recent_activity(source):
+    if not source:
+        return False
+    observed = source.get('health')
+    last = observed.get('last_seen') if isinstance(observed, dict) else None
+    return type(last) not in (int, float) or not 0 <= last <= time.time() - CLAIM_SECONDS
+
+
+def _live_claim(row):
+    return (row['event'] == 'UserPromptSubmit' and
+            (time.time() - row['updated_at'] < CLAIM_SECONDS or
+             _recent_activity(local.read_session(local.session_file(row['agent'], row['session_id'])))))
+
+
+def _write(file, fd, key, rows, rotated):
     _validate_rows(rows)
-    rows = sorted(rows, key=lambda row: (row['updated_at'], row['task_id']))[-MAX_SCOPES:]
-    store.write_json(file, {'schema_version': 1, 'workspace': key, 'scopes': rows}, dir_fd=fd)
+    active = {_owner_key(row) for row in rows}
+    rotated = [key for key in rotated if key not in active]
+    if len(rows) > MAX_SCOPES:
+        # Only a new boundary save can grow the list. Keep the newly appended row
+        # and refuse to displace a destination still committing its recovery.
+        evictable = [row for row in rows[:-1] if not _live_claim(row)]
+        if not evictable:
+            raise ValueError('all recovery slots have active transfers; retry at the next boundary')
+        oldest = min(evictable, key=lambda row: (row['updated_at'], row['task_id']))
+        rotated.append(_owner_key(oldest))
+        rows.remove(oldest)
+    rows = sorted(rows, key=lambda row: (row['updated_at'], row['task_id']))
+    record = {'schema_version': 1, 'workspace': key, 'scopes': rows}
+    if rotated:
+        record['rotated'] = rotated[-MAX_ROTATED:]
+    store.write_json(file, record, dir_fd=fd)
 
 
 def _contract(task, cwd):
@@ -218,15 +283,23 @@ def _save(ctx):
     cwd, key = _workspace(task.get('cwd'))
     local.session_file(ctx.agent, ctx.sid)
     row = _entry(ctx, task, cwd)
+    info = _state(ctx)
+    if info.get('resumed_task') == row['task_id'] and 'generation' in info:
+        row.update(origin_task=info.get('origin_task'), generation=info['generation'])
     with _storage(key, True) as (file, fd):
-        rows = _read(file, fd, key)
+        rows, rotated = _read(file, fd, key)
+        origin = row.get('origin_task', row['task_id'])
+        owner = next((old for old in rows if old['agent'] == ctx.agent and
+                      old.get('origin_task', old['task_id']) == origin), None)
+        if owner or 'generation' in row or info.get('saved_task') == row['task_id']:
+            if (_owner_key(row) != _owner_key(owner) if owner else _owner_key(row) not in rotated):
+                # A failed destination save can still release this claim. Recheck on every read.
+                task['evidence'] = {}
+                raise ValueError('Recovery ownership changed. This session cannot overwrite the current owner.')
         rows = [old for old in rows if (old['agent'], old['session_id']) != (ctx.agent, ctx.sid)]
-        info = _state(ctx)
-        rows = [old for old in rows if not (old['agent'] == ctx.agent and old['session_id'] == info.get('source_session')
-                                             and old['task_id'] == info.get('source_task'))]
-        _write(file, fd, key, rows + [row])
-    _state(ctx).update(saved_task=task['id'], saved_at=row['updated_at'], workspace=local.display_path(cwd),
-                       handoff=scope.markdown(scope.handoff(ctx.state)))
+        _write(file, fd, key, rows + [row], rotated)
+    info.update(saved_task=task['id'], owner_session=ctx.sid, saved_at=row['updated_at'],
+                workspace=local.display_path(cwd), handoff=scope.markdown(scope.handoff(ctx.state)))
     return ''
 
 
@@ -234,34 +307,52 @@ def save(ctx):
     return _attempt(ctx, _save)
 
 
+def _eligible(rows, ctx, cwd):
+    candidates = []
+    for row in rows:
+        if (row['agent'] != ctx.agent or row['session_id'] == ctx.sid
+                or not row['unfinished'] or row['scope']['mode'] != 'execute'):
+            continue
+        contract = _available_scope(row, cwd)
+        if contract is not None:
+            candidates.append((row, contract))
+    return candidates
+
+
 def _recover(ctx, prompt):
-    if ctx.state.get('task') is not None or not CONTINUE.fullmatch(prompt):
+    from honey import intent
+    if ctx.state.get('task') is not None or not intent.CONTINUE.fullmatch(prompt):
         return ''
     cwd, key = _workspace(ctx.payload.get('cwd'))
     local.session_file(ctx.agent, ctx.sid)
     try:
         with _storage(key, False) as (file, fd):
-            rows = _read(file, fd, key)
-            candidates = [row for row in rows if row['agent'] == ctx.agent and row['session_id'] != ctx.sid
-                          and row['unfinished'] and row['scope']['mode'] == 'execute' and row['event'] in BOUNDARIES]
+            rows, rotated = _read(file, fd, key)
+            candidates = _eligible(rows, ctx, cwd)
             if len(candidates) != 1:
                 _state(ctx)['recovery'] = 'ambiguous' if candidates else 'none'
                 return ('Multiple unfinished tasks match this workspace; no scope was restored. '
                         'Resolve which task the user means before resuming.') if candidates else ''
-            old = candidates[0]
-            if not _source_available(old, cwd):
-                _state(ctx)['recovery'] = 'unavailable'
-                return 'Saved work has newer or active scope; no older task was restored. Follow the current user intent.'
-            contract = old['scope']
+            old, contract = candidates[0]
             restored = {'turn': ctx.state.get('turn', 0)}
             task = tasks.create(restored, contract['request'], contract['mode'], contract['operation'], cwd,
                                 contract['targets'], contract['checks'], read_only=contract['read_only'],
                                 task_constraints=contract['constraints'])
+            # Transfer the same bounded scope under the workspace lock, before a second
+            # session can select it. A missing destination is recoverable after expiry.
+            claim = dict(old, session_id=ctx.sid, task_id=task['id'], scope=contract, updated_at=time.time(),
+                         event='UserPromptSubmit', event_count=ctx.state.get('health', {}).get('received_events', 0),
+                         origin_task=old.get('origin_task', old['task_id']), generation=old.get('generation', 0) + 1)
+            rows[rows.index(old)] = claim
+            _write(file, fd, key, rows, rotated)
+            ctx.claim_undo = (key, old, claim)
             ctx.state['task'] = task
     except FileNotFoundError:
         _state(ctx)['recovery'] = 'none'
         return ''
-    _state(ctx).update(recovery='resumed', source_session=old['session_id'], source_task=old['task_id'], resumed_task=task['id'])
+    _state(ctx).update(recovery='resumed', source_session=old['session_id'], source_task=old['task_id'],
+                       origin_task=claim['origin_task'], generation=claim['generation'], resumed_task=task['id'],
+                       owner_session=ctx.sid)
     return ('Recovered unfinished task scope automatically. Rerun all required checks; saved scope grants no '
             'permissions and no old proof was restored.\n' + recall.block(ctx.state))
 
@@ -272,22 +363,51 @@ def recover(ctx, prompt):
     return ctx.state.get('task') is not prior, message
 
 
-def _source_available(row, cwd):
+def release_failed_claim(ctx):
+    """Undo only our claim, never a replacement owner or a newer source task."""
+    key, previous, claim = ctx.claim_undo
+    with _storage(key, False) as (file, fd):
+        rows, rotated = _read(file, fd, key)
+        if claim in rows and not any((row['agent'], row['session_id']) == (previous['agent'], previous['session_id'])
+                                     for row in rows):
+            rows[rows.index(claim)] = previous
+            _write(file, fd, key, rows, rotated)
+
+
+def _available_scope(row, cwd):
     """An old boundary save cannot supersede newer, active or read-only source scope."""
+    claimed = row['event'] == 'UserPromptSubmit'
+    if claimed and ('generation' not in row or time.time() - row['updated_at'] < CLAIM_SECONDS):
+        return None
     source = local.read_session(local.session_file(row['agent'], row['session_id']))
     if not source:  # session files can expire; the validated durable scope remains usable
-        return True
+        return row['scope']
     if source.get('off'):
-        return False
+        return None
     task = source.get('task')
-    if (not isinstance(task, dict) or task.get('id') != row['task_id'] or
-            _workspace(task.get('cwd'))[0] != cwd or _contract(task, cwd) != row['scope'] or
-            not tasks.missing(source)):
-        return False
     observed = source.get('health')
+    if claimed:
+        if _recent_activity(source):
+            return None
+        if task is None:
+            return row['scope']  # Crash after claiming, before writing the destination session.
+    if (not isinstance(task, dict) or task.get('id') != row['task_id'] or
+            _workspace(task.get('cwd'))[0] != cwd or task.get('mode') != 'execute'):
+        return None
     if not isinstance(observed, dict) or type(observed.get('received_events')) is not int:
-        return False
-    return observed['received_events'] <= row['event_count'] or observed.get('last_event') in BOUNDARIES
+        return None
+    pending = tasks.missing(source)
+    if not pending or 'recovery-ownership-lost' in pending:
+        return None
+    contract = _contract(task, cwd)
+    if claimed:
+        # A crashed owner may have added targets or restrictions before its first boundary save.
+        if all(contract[k] == row['scope'][k] for k in scope.FIELDS - {'targets', 'constraints'}):
+            return contract
+    elif contract == row['scope'] and (observed['received_events'] <= row['event_count']
+                                      or observed.get('last_event') in BOUNDARIES):
+        return contract
+    return None
 
 
 def _compact(ctx):
@@ -315,15 +435,13 @@ def _pending_recovery_hint(ctx):
         canonical, key = _workspace(cwd)
         local.session_file(ctx.agent, ctx.sid)
         with _storage(key, False) as (file, fd):
-            rows = _read(file, fd, key)
-            candidates = [row for row in rows if row['agent'] == ctx.agent and row['session_id'] != ctx.sid
-                          and row['unfinished'] and row['scope']['mode'] == 'execute' and row['event'] in BOUNDARIES
-                          and _source_available(row, canonical)]
+            rows, _ = _read(file, fd, key)
+            candidates = _eligible(rows, ctx, canonical)
     except (FileNotFoundError, OSError, ValueError):
         return ''
     if len(candidates) != 1:
         return ''
-    scope_row = candidates[0]['scope']
+    _, scope_row = candidates[0]
     request = text.redact(scope_row.get('request') or 'Unnamed task', 90)
     checks = ', '.join(scope_row.get('checks') or ['verification'])
     return f"Saved unfinished task: {ascii(request)} (checks: {checks}). Say \"continue\" to resume its scope."
@@ -421,7 +539,7 @@ def _compare(ctx):
     if not limited:
         for file in files:
             data = local.read_object(file, experiment.MAX_BYTES, no_links=True)
-            if not {'schema_version', 'checks', 'model', 'task', 'baseline'} <= set(data):
+            if experiment.paired(data) or not {'schema_version', 'checks', 'model', 'task', 'baseline'} <= set(data):
                 continue
             condition, _ = experiment.validate(data)
             key = condition[:3] + (tuple(sorted(condition[3])),)

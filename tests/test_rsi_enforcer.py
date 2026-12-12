@@ -3,6 +3,9 @@ import contextlib
 import io
 import json
 import os
+from pathlib import Path
+import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch as mock
@@ -56,7 +59,7 @@ class Gate(unittest.TestCase):
         claimed = {"enforcer": {"level": "test", "suggestion": "regression test", "applied": "structure"}}
         self.assertEqual(curate.enforcer(claimed)["applied"], "prose")
         proven = {"enforcer": {"level": "test", "suggestion": "regression test", "proof": "fails on s3 before fix"}}
-        self.assertEqual(curate.enforcer(proven)["applied"], "structure")
+        self.assertEqual(curate.enforcer(proven)["applied"], "prose")
         self.assertEqual(curate.enforcer({"enforcer": {"level": "prose", "proof": "x"}})["applied"], "prose")
 
     def test_enforcer_text_stays_out_of_brief_and_rule_line(self):
@@ -124,21 +127,59 @@ class Display(Isolated):
 
 
 class Proof(Isolated):
-    def test_proof_turns_a_suggestion_into_structure(self):
+    def test_notes_are_self_reported_even_with_a_level(self):
         b = bullet("running git commands", "never force push to main", 2)
         curate.attach_enforcer(b)
         curate.save([b])
         with mock.object(cli.store, "git_commit"), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(cli.main(["proof", b["id"], "guard", "denied", "git push -f origin main"]), 0)
         e = curate.get(b["id"])["enforcer"]
-        self.assertEqual((e["level"], e["applied"]), ("guard", "structure"))
+        self.assertEqual((e["level"], e["applied"]), ("guard", "prose"))
         self.assertIn("git push -f", e["proof"])
 
     def test_prose_learning_needs_a_level(self):
         b = bullet("explaining", "keep it short")
         curate.save([b])
         self.assertEqual(curate.record_proof(b["id"], "lint fails on long reply")["applied"], "prose")
-        self.assertEqual(curate.record_proof(b["id"], "lint fails on long reply", "lint")["applied"], "structure")
+        self.assertEqual(curate.record_proof(b["id"], "lint fails on long reply", "lint")["applied"], "prose")
+
+    def test_real_check_requires_regression_and_distinct_control_with_stable_source(self):
+        b = bullet('parser regression', 'test before sharing', 2, status='active')
+        curate.save([b])
+        old = os.getcwd()
+        self.addCleanup(os.chdir, old)
+        repo = Path(self.tmp.name, 'repo')
+        repo.mkdir()
+        os.chdir(repo)
+        Path('tests').mkdir()
+        Path('tests/regression.py').write_text("from pathlib import Path\nimport sys\nsys.exit(Path('value').read_text() != 'fixed')\n")
+        Path('tests/control.py').write_text("from pathlib import Path\nassert Path('value').read_text() != 'other'\n")
+        Path('value').write_text('broken')
+        for args in (('init', '-q'), ('add', '.'), ('-c', 'user.name=Honey', '-c', 'user.email=test@example.org',
+                                                   '-c', 'commit.gpgsign=false', 'commit', '-qm', 'fixture')):
+            subprocess.run(['git', *args], check=True)
+        def check(phase, test='regression'):
+            return cli.main(['check', b['id'], '--phase', phase, '--level', 'test', '--',
+                             sys.executable, 'tests/' + test + '.py'])
+
+        self.assertEqual(check('before'), 0)
+        self.assertNotEqual(check('after'), 0)
+        Path('value').write_text('fixed')
+        self.assertNotEqual(check('after', 'control'), 0)
+        self.assertEqual(check('after'), 0)
+        self.assertNotEqual(check('control'), 0)
+        self.assertEqual(curate.enforcer(curate.get(b['id']))['applied'], 'prose')
+        Path('value').write_text('other')
+        self.assertNotEqual(check('control', 'control'), 0)
+        Path('value').write_text('fixed')
+        self.assertEqual(check('after'), 0)
+        self.assertEqual(check('control', 'control'), 0)
+        saved = curate.get(b['id'])
+        self.assertEqual(curate.enforcer(saved)['applied'], 'structure')
+        self.assertEqual(curate.enforcer(dict(saved, violations=1))['applied'], 'prose')
+        self.assertEqual(curate.enforcer(dict(saved, then='different advice'))['applied'], 'prose')
+        self.assertNotEqual(check('before'), 0)  # successful original cannot certify a regression
+        self.assertEqual(curate.enforcer(curate.get(b['id']))['applied'], 'prose')
 
     def test_unknown_id_and_empty_proof(self):
         self.assertIsNone(curate.record_proof("nope", "x"))

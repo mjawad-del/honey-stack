@@ -1,6 +1,6 @@
 # 🍯 honey-stack
 
-**An always-on workflow layer for Claude Code and Codex that learns from every session.**
+**A local orchestrator for Claude Code and Codex that coordinates work, verifies results and learns from completed tasks.**
 
 [![ci](https://github.com/umararshad4/honey-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/umararshad4/honey-stack/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/umararshad4/honey-stack)](https://github.com/umararshad4/honey-stack/releases)
@@ -12,6 +12,7 @@ honey-stack combines the best of [Superpowers](https://github.com/obra/superpowe
 - **Small:** a compact always-on layer, with focused skills loaded when needed.
 - **Disciplined:** sizes each task, makes the smallest complete change and proves it before "done".
 - **Self-improving:** turns your corrections into rules and evaluated skill patches.
+- **Resumable** · Keeps a goal, worker assignments, dependencies and current evidence in the workspace's run record.
 - **Local and reversible:** Honey state stays in `~/.honey/`; `honey uninstall` restores everything. External history integrations are optional.
 
 ## Quick start
@@ -57,6 +58,18 @@ Startup and new-task context includes status and missing checks. Stop also compa
 
 This is enabled by default. Set `"automation": {"enabled": false}` in `~/.honey/config.json` to opt out, or pause the session with `honey off`. Your agent can manage the commands below; you do not need to run them for every task.
 
+### Coordinate a change across workers
+
+For a multi-step code change the agent can start a run from the execution task, a short goal or a JSON plan. Honey checks dependencies and conflicting paths, assigns time-limited claims and requires fresh verification against the combined checkout. The host decides which workers and tools to launch.
+
+```bash
+honey run start --goal "Fix CSV export" --constraint "Preserve the public API" --check regression
+honey run next --json
+honey run claim --worker developer --json
+```
+
+Use `honey status` to see the goal, outstanding work, owner and next action after an interruption. `honey run lessons` shows checks and recoveries from comparable completed work. Advice stays local and can be retired. [Complete examples including parallel work, recovery and PR verification](docs/orchestration.md)
+
 ### Inspect or save a named milestone
 
 Run `honey status --session ID` in a terminal to see hook delivery, saved modes, the active task and missing checks. Save the overlay directly with `honey delusional on --session ID`. Both commands accept `--agent codex|claude` and `--json`.
@@ -75,7 +88,7 @@ honey ship test                                                               # 
 ```
 
 - **Any branch on your remote can be the target** (`main`, `staging`, `release/2.0`, ...). A word that is a file is committed; a word that is both is refused.
-- **Safe by default:** stages only the files you name, commits nothing if `--check` fails, refuses to commit on the default branch, never force-pushes, and reuses an open PR instead of opening a second.
+- **Target verification** · Checks the repository, branch, base and draft state before reusing a PR and verifies its exact head after push. A mismatch or failed lookup stops delivery. The default branch is protected and pushes never force.
 - **Named paths stay scoped.** A commit with paths includes only those paths; unrelated staged and unstaged work stays in place. With no paths, `-m` commits the existing index.
 - **No `-m`?** It ships commits you already made and fills the PR from them. Uncommitted changes always need a subject.
 

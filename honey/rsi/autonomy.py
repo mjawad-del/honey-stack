@@ -63,7 +63,7 @@ def apply(proposal: dict) -> str:
         if not re.fullmatch(r"[a-z][a-z0-9-]*", skill) or not os.path.isfile(os.path.join(paths.REPO, "skills", skill, "SKILL.md")):
             raise ValueError("unknown upstream skill")
         from honey.rsi import patch
-        result = patch.propose(skill, "upstream", proposal.get("upstream", ""))
+        result = patch.propose(skill, "upstream", proposal.get("upstream", ""), proposal)
         if not result.get("proposed"):
             raise Deferred("upstream patch not ready: " + str(result))
         proposal["child"] = result["proposed"]
@@ -162,10 +162,12 @@ def run() -> dict:
     if not enabled():
         return {"skipped": "autonomy disabled", "publication": announced}
     out = {"applied": [], "changes": [], "blocked": [], "deferred": []}
-    queue = sorted(review.pending(), key=lambda p: (p.get("last_attempt_ns", 0), p.get("created", ""), p["id"]))
+    proposals = review.all_proposals()
+    parents = review.parent_index(proposals)
+    queue = sorted(review.pending(proposals), key=lambda p: (p.get("last_attempt_ns", 0), p.get("created", ""), p["id"]))
     for proposal in queue[:MAX_PER_RUN]:
         try:
-            validate_sources(proposal)
+            validate_sources(proposal, parents)
             if proposal.get("type") == "upstream_port" and not proposal.get("child"):
                 raise Deferred("upstream patch awaits the daily improvement pass")
             if proposal.get("type") in ("instr_edit", "instr_remove"):
@@ -181,8 +183,8 @@ def run() -> dict:
                 reason = preparation.get("skipped") or preparation.get("error") or "awaiting daily skill preparation"
                 raise Deferred(str(reason))
             result = apply(proposal)
-            saved = review.decide(proposal["id"], "apply", result)
-            saved.update(decision_source="automatic", last_error=None, last_attempt=text.now(),
+            saved = review.decide(proposal["id"], "apply", result, source="automatic")
+            saved.update(last_error=None, last_attempt=text.now(),
                          last_attempt_ns=time.time_ns(), attempt_state="applied")
             store.write_json(paths.path("proposals", saved["id"] + ".json"), saved)
             out["applied"].append(saved["id"])
@@ -203,14 +205,16 @@ def run() -> dict:
     return out
 
 
-def validate_sources(proposal: dict) -> None:
+def validate_sources(proposal: dict, parents=None) -> None:
     """Do not resurrect a rule forgotten or superseded since proposal creation."""
-    remote_block = review.remote_block_reason(proposal)
+    remote_block = review.remote_block_reason(proposal, parents)
     if remote_block:
         raise Deferred(remote_block)
     sources = list(proposal.get("bullet_ids") or [])
-    if proposal.get("type") in ("instr_edit", "instr_remove") and not sources:
-        raise ValueError("instruction audit has no source learning IDs; re-audit or apply manually")
+    if proposal.get("type") in ("instr_edit", "instr_remove"):
+        versions = proposal.get("bullet_versions")
+        if not sources or not isinstance(versions, dict) or set(versions) != set(sources):
+            raise ValueError("instruction audit needs versioned source learning IDs. Re-audit or review manually.")
     source = (proposal.get("edit") or {}).get("bullet")
     if source:
         sources.append(source)
@@ -221,5 +225,5 @@ def validate_sources(proposal: dict) -> None:
             sources.append(guard["bullet"])
     for ident in sources:
         b = curate.get(ident)
-        if not b or b.get("status") != "active" or curate.never_hit(b.get("when", ""), b.get("then", "")):
+        if not b or b.get("status") != "active" or curate.never_hit(b.get("when", ""), b.get("then", ""), b.get("scope", "global")):
             raise ValueError("source learning is no longer eligible: " + str(ident))

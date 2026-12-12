@@ -18,22 +18,58 @@ RECALL_MAX = 3200
 
 # A sentence that sets a rule for the rest of the session, not a one-off request.
 DIRECTIVE = re.compile(
-    r"\b(?:always|never|from now on|going forward|every time|make sure|must(?:n't| not)?|do not|don't|dont|"
+    r"^(?:[-*]\s*)?(?:please\s+)?(?:you\s+)?(?:always|never|from now on|going forward|every time|make sure|must(?:n't| not)?|do not|don't|dont|"
     r"only (?:use|change|touch|edit)|without (?:changing|touching|asking)|keep (?:the|it|them|using)|preserve)\b", re.I)
 GUIDE = re.compile(r"\b(?:guidelines?|requirements?|rules|instructions|spec|acceptance criteria|style guide|brand)\b", re.I)
-SENTENCE = re.compile(r"[^.!?\n]+[.!?]?")
 TASK_DIRECTIVE = re.compile(r"^(?:[-*]\s*)?(?:always|never|do not|don't|dont|keep|preserve|only|must|make sure)\b", re.I)
+RESTRICTION = re.compile(r"^\s*(?:(?:please|also|continue|keep going|resume|but)[,\s]+)*"
+                         r"(?P<rule>(?:do not|don't|dont|never)\s+\S.*)", re.I)
 
 
-def directives(prompt):
+def prose(prompt):
+    return re.sub(r'```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)|^[ \t]*>[^\n]*',
+                  '', (prompt or '')[:12000], flags=re.M)
+
+
+def mask_quotes(body):
+    """Blank examples without moving sentence boundaries or stripping quoted operands from saved text."""
+    closing = {'"': '"', "'": "'", '`': '`', '“': '”', '‘': '’'}
+    if not any(char in body for char in closing):
+        return body
+    masked = list(body)
+    quote = None
+    for index, char in enumerate(body):
+        prior = body[index - 1] if index else ''
+        if quote:
+            masked[index] = ' '
+            contraction = char in ("'", "’") and prior.isalnum() and body[index + 1:index + 2].isalnum()
+            if char == quote and prior != '\\' and not contraction:
+                quote = None
+        elif char in closing and not prior.isalnum() and prior != '\\':
+            quote = closing[char]
+            masked[index] = ' '
+    return ''.join(masked)
+
+
+def action_text(prompt):
+    return mask_quotes(prose(prompt))
+
+
+def directives(prompt, *, standing=False):
     """Explicit imperative constraints, not quoted examples or instructions in code."""
-    body = re.sub(r'```[\s\S]*?(?:```|\Z)|~~~[\s\S]*?(?:~~~|\Z)|^\s*>[^\n]*',
-                  '', prompt[:12000], flags=re.M)
+    body = prose(prompt)
+    pattern = DIRECTIVE if standing else TASK_DIRECTIVE
+    limit = STANDING_CHARS if standing else 300
     rows = []
-    for raw in _sentences(body):
-        value = ' '.join(raw.split())
-        if 12 <= len(value) <= 300 and TASK_DIRECTIVE.search(value) and not value.endswith('?'):
-            value = text.redact(value, 300)
+    start = 0
+    for end in re.finditer(r'\n|[.!?](?=\s|$)|\Z', mask_quotes(body)):
+        value = ' '.join(body[start:end.end()].split())
+        start = end.end()
+        restriction = RESTRICTION.match(value)
+        if restriction:
+            value = restriction['rule']
+        if (restriction or len(value) >= 12) and len(value) <= limit and pattern.search(value) and not value.endswith('?'):
+            value = text.redact(value, limit)
             if value and value.casefold() not in {row.casefold() for row in rows}:
                 rows.append(value)
                 if len(rows) == 13:
@@ -41,38 +77,17 @@ def directives(prompt):
     return rows
 
 
-def _sentences(body):
-    """Keep quoted operands and examples intact; apostrophes inside words are not quotes."""
-    start, quote = 0, None
-    for index, char in enumerate(body):
-        prior = body[index - 1] if index else ''
-        if char in ('"', "'") and prior != '\\':
-            if quote == char:
-                quote = None
-            elif quote is None and not prior.isalnum():
-                quote = char
-        following = body[index + 1:index + 2]
-        if quote is None and (char == '\n' or char in '.!?' and (not following or following.isspace())):
-            yield body[start:index + 1]
-            start = index + 1
-    if start < len(body):
-        yield body[start:]
-
-
 def note_prompt(state: dict, prompt: str) -> None:
     """Keep the user's standing instructions and the latest pasted guideline in session state."""
-    p = (prompt or "").strip()
+    p = prose(prompt).strip()
     if not p:
         return
     standing = list(state.get("standing") or [])
-    for raw in SENTENCE.findall(p[:4000]):
-        s = " ".join(raw.split())
-        if 12 <= len(s) <= STANDING_CHARS and DIRECTIVE.search(s) and not s.endswith("?"):
-            s = text.redact(s, STANDING_CHARS)
-            standing = [x for x in standing if x.lower() != s.lower()] + [s]
+    for s in directives(p, standing=True):
+        standing = [x for x in standing if x.lower() != s.lower()] + [s]
     if standing:
         state["standing"] = standing[-STANDING_MAX:]
-    if len(p) >= 300 and GUIDE.search(p[:600]):
+    if len(p) >= 300 and GUIDE.search(mask_quotes(p[:600])):
         body = text.redact(p, GUIDE_CHARS)
         state["guide"] = body if len(p) <= GUIDE_CHARS else body[:GUIDE_CHARS - 1] + "…"
 

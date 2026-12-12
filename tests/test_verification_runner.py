@@ -62,6 +62,16 @@ class VerificationRunner(unittest.TestCase):
         self.assertNotEqual(self.run_check().returncode, 0)
         self.assertIn('verification', self.status()['missing_checks'])
 
+    def test_distinct_named_checks_retain_their_own_results(self):
+        setup = self.cli('set', '--agent', 'codex', '--session', 'runner', '--mode', 'execute',
+                         '--check', 'verification', '--check', 'lint')
+        self.assertEqual(setup.returncode, 0, setup.stderr)
+        self.assertEqual(self.run_check().returncode, 0)
+        result = self.cli('run', '--agent', 'codex', '--session', 'runner', '--check', 'lint',
+                          '--', 'git', 'diff', '--check')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.status()['missing_checks'], [])
+
     def test_opaque_progress_event_during_long_check_does_not_destroy_proof(self):
         import time
         marker = self.home / 'check-started'
@@ -107,6 +117,65 @@ class VerificationRunner(unittest.TestCase):
         self.event('PostToolUseFailure', tool_name='functions.exec', tool_input={'code': 'opaque'},
                    error='failed', tool_use_id='outer-failed')
         self.assertIn('verification', self.status()['missing_checks'])
+
+    def test_child_edit_invalidates_runner_even_if_output_is_restored(self):
+        self.assertEqual(self.run_check().returncode, 0)
+        ident = self.status()['task']['evidence']['verification']['id']
+        self.event('PostToolUse', agent_id='worker', tool_name='Edit', tool_input={'file_path': 'source.py'})
+        self.assertIn('verification', self.status()['missing_checks'])
+        result = self.cli('verify', '--agent', 'codex', '--session', 'runner',
+                          '--check', 'verification', '--tool-call', ident)
+        self.assertNotEqual(result.returncode, 0)
+
+    def test_child_worktree_changes_do_not_invalidate_shared_checkout_evidence(self):
+        other = Path(self.tmp.name, 'isolated')
+        self.git('worktree', 'add', '-q', '--detach', str(other))
+        self.assertEqual(self.run_check().returncode, 0)
+        event = dict(session_id='runner', cwd=str(other), hook_event_name='PostToolUse',
+                     agent_id='worker', tool_name='Edit')
+        (other / 'source.py').write_text('value = 2\n', encoding='utf-8')
+        hook('codex', dict(event, tool_input={'file_path': 'source.py'}))
+        self.assertFalse(self.status()['missing_checks'])
+        hook('codex', dict(event, tool_input={'file_path': str(self.project / 'source.py')}))
+        self.assertIn('verification', self.status()['missing_checks'])
+
+    def test_runner_and_hook_use_the_same_attempt_order(self):
+        import shlex
+        command = shlex.join([sys.executable, 'tests/check.py'])
+        shell = dict(tool_name='Bash', tool_input={'command': command}, tool_use_id='early')
+        self.event('PreToolUse', **shell)
+        self.assertEqual(self.run_check().returncode, 0)
+        self.event('PostToolUseFailure', error='stale', **shell)
+        self.assertFalse(self.status()['missing_checks'])
+
+    def test_runner_rechecks_ownership_before_and_after_the_command(self):
+        self.event('Stop', last_assistant_message='Still working.')
+        payload = dict(session_id='destination', cwd=str(self.project),
+                       hook_event_name='UserPromptSubmit', prompt='Continue')
+        script = ('import sys\nsys.path.insert(0, ' + repr(REPO) + ')\n'
+                  'from honey import dispatch\ndispatch.handle("codex", ' + repr(payload) + ')\n')
+        (self.project / 'tests/check.py').write_text(script, encoding='utf-8')
+        self.assertNotEqual(self.run_check().returncode, 0)
+        self.assertIn('recovery-ownership-lost', self.status()['missing_checks'])
+        (self.project / 'tests/check.py').write_text('print("unexpected execution")\n', encoding='utf-8')
+        result = self.run_check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn('unexpected execution', result.stdout)
+
+    def test_runner_cannot_override_a_newer_observed_failure_or_child_edit(self):
+        import shlex
+        command = shlex.join([sys.executable, 'tests/check.py'])
+        for name, fields in (
+                ('PostToolUseFailure', dict(tool_name='Bash', tool_input={'command': command}, tool_use_id='later')),
+                ('PostToolUse', dict(agent_id='worker', tool_name='Edit', tool_input={'file_path': 'source.py'}))):
+            with self.subTest(event=name):
+                # A subprocess reports an event before the outer check returns.
+                payload = dict(fields, session_id='runner', cwd=str(self.project), hook_event_name=name)
+                script = ('import sys\nsys.path.insert(0, ' + repr(REPO) + ')\n'
+                          'from honey import dispatch\ndispatch.handle("codex", ' + repr(payload) + ')\n')
+                (self.project / 'tests/check.py').write_text(script, encoding='utf-8')
+                self.assertNotEqual(self.run_check().returncode, 0)
+                self.assertIn('verification', self.status()['missing_checks'])
 
     def test_committing_source_invalidates_real_check(self):
         self.assertEqual(self.run_check().returncode, 0)

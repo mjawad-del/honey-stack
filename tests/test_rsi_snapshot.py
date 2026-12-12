@@ -46,8 +46,10 @@ class RuntimeSnapshot(unittest.TestCase):
     def draft(self, evaluator=None):
         with mock.object(patch, 'run_eval', side_effect=evaluator or self.evaluate):
             result = patch._evaluate('debug', 'diagnosis', 'Reproduce and verify.\n', 'Fix observed failure',
-                                     [{'prompt': 'Debug the failure', 'should_fire': True, 'reply_regex': ''}],
+                                     [{'prompt': 'Debug the failure', 'should_fire': True, 'reply_regex': ''},
+                                      {'prompt': 'Summarize the failure report only', 'should_fire': False, 'reply_regex': ''}],
                                      ['Please reproduce this failure.'])
+        self.assertIn('proposed', result)
         return store.read_json(paths.path('proposals', result['proposed'] + '.json'))
 
     def test_maintained_cases_are_selected_with_candidate(self):
@@ -59,9 +61,32 @@ class RuntimeSnapshot(unittest.TestCase):
             self.assertIn('behavior-failed-verification', selected)
             calls.append(selected)
             return selected
-        p = self.draft(evaluate)
+        # Coarse clocks can give the positive and near-miss cases the same timestamp.
+        with mock('time.time_ns', return_value=123456789):
+            p = self.draft(evaluate)
+        self.assertEqual(len(set(p['eval']['generated_cases'])), 2)
         self.assertEqual(len(calls), 2)
         self.assertEqual(p['eval']['behavioral']['runner'], 'claude-plugin-eval')
+
+    def test_existing_skill_needs_a_real_trigger_pair_before_paid_evaluation(self):
+        active = dict(prompt='Debug the export failure', should_fire=True, reply_regex='')
+        for cases in ([active], [active, active], [active, dict(active, should_fire=False)],
+                      [active, dict(active, should_fire=False, prompt='What is two plus two?')]):
+            with self.subTest(cases=cases), mock.object(patch, 'run_eval', side_effect=self.evaluate) as paid:
+                with self.assertRaisesRegex(ValueError, 'trigger'):
+                    patch._evaluate('debug', 'diagnosis', 'Reproduce and verify.\n', 'Fix', cases, [])
+                paid.assert_not_called()
+
+    def test_recovering_after_successful_sync_does_not_reset_new_observations(self):
+        proposal = self.draft()
+        with mock('honey.install.sync', return_value=0) as sync:
+            patch.accept(proposal)
+            cards = store.read_json(paths.path('scorecards.json'))
+            cards['debug']['inv_model'] = 3
+            store.write_json(paths.path('scorecards.json'), cards)
+            patch.accept(store.read_json(paths.path('proposals', proposal['id'] + '.json')))
+        sync.assert_called_once()
+        self.assertEqual(store.read_json(paths.path('scorecards.json')), cards)
 
     def test_changed_generated_grader_is_rejected(self):
         def evaluate(root, pattern, out, eval_dir='evals'):
@@ -71,6 +96,45 @@ class RuntimeSnapshot(unittest.TestCase):
             return result
         with self.assertRaisesRegex(ValueError, 'fixture|grader'):
             self.draft(evaluate)
+
+    def test_only_the_evaluated_candidate_and_fixtures_can_be_committed(self):
+        p = self.draft()
+        wt = p['worktree']
+        original = self.git('rev-parse', 'HEAD')
+        # Even a revised pointer to the new commit must not relabel old evaluation results.
+        Path(wt, 'skills/debug/SKILL.md').write_text('A different change\n', encoding='utf-8')
+        self.git('-C', wt, 'commit', '-qam', 'change after eval')
+        p['patch_sha'] = self.git('-C', wt, 'rev-parse', 'HEAD')
+        with mock('honey.install.sync', return_value=0) as sync, self.assertRaisesRegex(ValueError, 'candidate'):
+            patch.accept(p)
+        sync.assert_not_called()
+        self.assertEqual(self.git('rev-parse', 'HEAD'), original)
+
+    def test_merge_uses_the_evaluated_commit_if_the_branch_moves(self):
+        p = self.draft()
+        real = patch.git
+        def race(*args, **kwargs):
+            if args[:2] == ('merge', '--ff-only'):
+                self.git('-C', p['worktree'], 'commit', '--allow-empty', '-qm', 'late')
+            return real(*args, **kwargs)
+        with mock.object(patch, 'git', side_effect=race), mock('honey.install.sync', return_value=0):
+            patch.accept(p)
+        self.assertEqual(self.git('rev-parse', 'HEAD'), p['patch_sha'])
+        self.assertTrue(Path(p['worktree']).exists())
+
+    def test_dirty_target_after_merge_blocks_sync(self):
+        p = self.draft()
+        real = patch.git
+        def race(*args, **kwargs):
+            result = real(*args, **kwargs)
+            if args[:2] == ('merge', '--ff-only'):
+                self.write('skills/debug/SKILL.md', 'edit during merge')
+            return result
+        with mock.object(patch, 'git', side_effect=race), mock('honey.install.sync', return_value=0) as sync:
+            with self.assertRaisesRegex(ValueError, 'target'):
+                patch.accept(p)
+        sync.assert_not_called()
+        self.assertEqual(p['application']['state'], 'sync_pending')
 
     def test_changed_prepared_grader_is_rejected(self):
         def evaluate(root, pattern, out, eval_dir='evals'):
@@ -102,7 +166,8 @@ class RuntimeSnapshot(unittest.TestCase):
                     return result
                 with mock.object(patch, 'run_eval', side_effect=evaluate):
                     result = patch._evaluate('debug', 'diagnosis', 'Reproduce and verify.\n', 'Fix failure',
-                                             [{'prompt': 'Debug', 'should_fire': True, 'reply_regex': ''}], [])
+                                             [{'prompt': 'Debug the failure', 'should_fire': True, 'reply_regex': ''},
+                                              {'prompt': 'Summarize the failure', 'should_fire': False, 'reply_regex': ''}], [])
                 self.assertIn('dropped', result)
                 self.assertEqual(self.git('rev-parse', 'HEAD'), self.before)
 

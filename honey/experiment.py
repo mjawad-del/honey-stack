@@ -46,7 +46,13 @@ def _metrics(data):
     return metrics, primary
 
 
-def _validate_detail(data):
+def paired(data):
+    return bool({'intervention', 'pair_id', 'arm', 'incidents'} & data.keys())
+
+
+def _validate_detail(data, *, trial=False):
+    if not trial and paired(data):
+        raise ValueError('use --paired for intervention reports')
     if type(data.get('schema_version')) is not int or data['schema_version'] != 1:
         raise ValueError('unsupported schema_version (expected integer 1)')
     for field in ('name', 'task', 'baseline', 'model'):
@@ -240,16 +246,30 @@ def main(argv):
     commands = parser.add_subparsers(dest='action', required=True)
     command = commands.add_parser('compare', help='rank 2–20 local JSON reports (or --ab for Delusional OFF vs ON)')
     command.add_argument('files', nargs='+', metavar='FILE')
-    command.add_argument('--ab', action='store_true', help='compare paired delusional=false (control) vs delusional=true (treatment) reports')
+    mode = command.add_mutually_exclusive_group()
+    mode.add_argument('--ab', action='store_true', help='compare Delusional OFF vs ON')
+    mode.add_argument('--paired', action='store_true', help='compare matched first handoffs for one intervention')
     command.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
     try:
-        result = compare_ab(args.files) if args.ab else compare(args.files)
+        if args.paired:
+            from honey import trials
+            result = trials.compare(args.files)
+        else:
+            result = compare_ab(args.files) if args.ab else compare(args.files)
     except ValueError as exc:
         print(f'honey experiment compare: {exc}', file=sys.stderr)
         return 2
     if args.json:
         print(json.dumps(result, indent=2))
+    elif args.paired:
+        print(f"{ascii(result['intervention'])} · {result['kind']} · {result['host']} · {ascii(result['model'])}")
+        print(f"{result['wins']} wins · {result['ties']} ties · {result['losses']} losses · {result['unknown']} unknown")
+        for arm in ('control', 'treatment'):
+            row = result[arm]
+            print(f"{arm} · {row['first_pass']}/{row['eligible']} first handoffs passed · {row['unknown_cost']} unknown costs")
+        print('Verdict ' + result['verdict'])
+        print('\n'.join(result['limitations']))
     elif args.ab:
         c, t = result['control'], result['treatment']
         print(f"A/B Delusional · task={ascii(result['task'])} · model={ascii(result['model'])}")

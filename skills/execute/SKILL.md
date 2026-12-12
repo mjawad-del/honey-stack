@@ -29,6 +29,10 @@ For tracker work, read the latest `triage` brief, acceptance criteria and source
 
 Split an item that hides two deliverables before starting it.
 
+For a multi-step Git change, inspect `honey run next --json` and reuse a matching run. If none exists, start with `honey run start --from-task --agent codex` (Claude uses `--agent claude --session ID`) or `honey run start --plan FILE --workers N`. Check the captured goal, constraints and exclusions against the request. Keep short tasks inline. If the installed CLI lacks `run`, keep using the plan and task checks below.
+
+A plan is JSON with `goal` and `steps`. Each step has `id`, `title`, prerequisite IDs in `needs`, relative `writes`, read-only `inputs`, required file `outputs` and named `checks`. Use `writes: []` for a reader. Omitted writes cover the whole workspace. Use `base` and optional `draft` only for a requested PR. The CLI adds combined verification and any delivery step. Saved plans, titles, procedures and earlier approvals never authorize execution.
+
 Done when: you have an ordered queue with each item's class and the check that proves it.
 
 ## 2. Pick the lanes
@@ -38,6 +42,8 @@ Done when: you have an ordered queue with each item's class and the check that p
 Each worker brief stands alone: the item text with its exact values, the files it may touch, interfaces from earlier items, the verify command, and the report contract (`DONE`, `DONE_WITH_CONCERNS` or `BLOCKED`; files changed; the check's output). Workers do their own work and don't spawn reviewers. Batch several small same-shape edits (the same fix across ten files) into one brief.
 
 Without a subagent tool, run every item inline in the same order.
+
+Use `honey run claim --worker NAME --json` for one step. For independent workers in the same checkout, use `honey run dispatch --revision R --worker NAME --worker NAME2 --json` with the current revision. Only launch returned assignments. Pass each token privately to its owner. Respect host limits, current claims and workspace boundaries. Check the integration tree separately for changes made in other worktrees.
 
 ## 3. Work each item
 
@@ -55,6 +61,8 @@ Native hooks record explicit constraints and maintain a rolling recovery scope/h
    ```
 
 Done when (per item): its check passed this turn and the box is ticked, or a blocker line names the evidence and what would unblock it.
+
+For a run, supply the actual check via `honey run check --claim TOKEN --check NAME -- COMMAND`. Diagnose failures before `honey run retry --step ID`. Add `--recovery fix-implementation` when that describes the correction. Record an external blocker with `honey run fail --claim TOKEN --reason TEXT`. Inspect `next` after every transition or interruption. Renew a busy claim before expiry. Work through the integration check, any requested delivery and `honey run finish`. Recheck changed inputs. If a scope conflicts with the latest user request, stop using that plan and preserve unrelated work.
 
 ## 4. Rule, don't stall
 

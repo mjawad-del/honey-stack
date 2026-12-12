@@ -58,14 +58,13 @@ def _unknown(event) -> bool:
 
 def defer(ctx, event) -> bool:
     """Hold a Codex shell event without an exit code until the transcript shows how it ended."""
-    if ctx.agent != 'codex':
+    if ctx.agent != 'codex' or not _unknown(event):
         return False
-    # Once something is held, later events queue behind it so evidence keeps its order.
-    transcript = ctx.payload.get('transcript_path')
-    if not ctx.state.get('pending_exec') and not (_unknown(event) and isinstance(transcript, str) and transcript):
+    # Attempt IDs carry the order. A delayed transcript must not hold back an edit or a known result.
+    transcript = ctx.payload.get('transcript_path') or ctx.state.get('transcript_path')
+    if not isinstance(transcript, str) or not transcript:
         return False
-    if isinstance(transcript, str) and transcript:
-        ctx.state['transcript_path'] = transcript
+    ctx.state['transcript_path'] = transcript
     pending = ctx.state.setdefault('pending_exec', [])
     pending.append(event)
     ctx.dirty = True

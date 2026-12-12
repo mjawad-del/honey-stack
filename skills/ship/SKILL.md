@@ -40,8 +40,8 @@ Run `git push`, adding `-u origin <branch>` the first time. On the default branc
 
 ## PR
 
-1. **Check for an existing PR** with `gh pr view --json url,state` (`glab mr view` on GitLab). If one is open, update its body instead of opening a second.
-2. **Pick the base.** Use the branch's upstream, or the branch it forked from. If the base has moved, bring it in and rerun `verify` before opening.
+1. **Pin the target.** Use the requested repository, base, branch and draft state. When no base was requested, check where the branch forked. If the base has moved, integrate it as appropriate and rerun `verify` before opening.
+2. **Check for an existing PR** with `gh pr list --repo REPO --head BRANCH --state open --json url,state,baseRefName,headRefName,headRefOid,isCrossRepository,isDraft` (`glab mr view` on GitLab). Refuse ambiguous, mismatched or unreadable targets. Reuse a matching PR. Keep its body unless an update is requested.
 3. **Write the title** like a commit subject. Write the body to a file. Follow `.github/pull_request_template.md` if the repo has one, otherwise use:
 
    ```
@@ -51,7 +51,9 @@ Run `git push`, adding `-u origin <branch>` the first time. On the default branc
    ## Risk      what could break, migrations or rollout notes, what wasn't checked
    ```
 
-4. **Open it** with `gh pr create --base <base> --title "<title>" --body-file <file>`, and pass `--draft` if the user asked for a draft. Done when: `gh pr view` prints the URL, and you report it.
+4. **Open it** with `gh pr create --repo REPO --head BRANCH --base BASE --title "<title>" --body-file FILE`, and pass `--draft` for a requested draft. Read the PR back and verify all target fields plus the exact published SHA. Reconcile after an unknown response before attempting another write.
+
+For a coordinated PR, claim `deliver` after integration passes on the clean committed revision. `honey run deliver --claim TOKEN` verifies an existing PR. Add `--publish` only with permission to push the current commits and create a PR. Use `honey run finish` to confirm the result again. Report merge, release and installation separately where requested.
 
 **Reply:** commit SHA, branch, PR link, and merged or open, as the status block's `Shipped:` line. Say "open, not merged" plainly when it is.
 

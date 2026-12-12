@@ -21,22 +21,25 @@ def status(as_json=False):
         by[b.get("status")] = by.get(b.get("status"), 0) + 1
     txt, ids = curate.brief("claude", "")
     costs = store.read_jsonl(paths.path("costs.jsonl"))
-    month_rows = [c for c in costs if c.get("ts", "").startswith(time.strftime("%Y-%m"))]
-    month = sum(c.get("usd") or 0 for c in month_rows)
-    unknown_costs = sum(c.get("usd") is None for c in month_rows)
+    month_rows = [c for c in costs if c.get("ts", "").startswith(time.strftime("%Y-%m", time.gmtime()))]
+    month = sum(c.get("usd") or 0 for c in month_rows if not c.get("estimated"))
+    reserved = sum(c.get("usd") or 0 for c in month_rows if c.get("estimated"))
+    unknown_costs = sum(c.get("usd") is None or bool(c.get("estimated")) for c in month_rows)
     ev_dir = paths.path("events")
-    n_sessions = sum(len(fs) for _, _, fs in os.walk(ev_dir)) if os.path.isdir(ev_dir) else 0
+    n_sessions = len({f for _, _, files in os.walk(ev_dir) for f in files if f.endswith(".jsonl")})
+    proposals = review.all_proposals()
     suggestion_issues = [dict(id=p['id'], status=p.get('status'), **{
         key: p['github_issue'][key] for key in
         ('url', 'remote_state', 'state_reason', 'closure', 'checked_at', 'reconciliation_error')
-        if key in p['github_issue']}) for p in review.all_proposals() if p.get('github_issue')]
-    out = {"suggestion_issues": suggestion_issues, "home": paths.home(), "bullets": by, "pending_review": len(review.pending()), "brief_chars": len(txt),
+        if key in p['github_issue']}) for p in proposals if p.get('github_issue')]
+    out = {"suggestion_issues": suggestion_issues, "home": paths.home(), "bullets": by, "pending_review": len(review.pending(proposals)), "brief_chars": len(txt),
            "brief_ids": ids, "sessions_observed": n_sessions, "usd_this_month": round(month, 4),
            "autonomous": autonomy.enabled(),
            "publication": publish.config(),
            "recent_publication": store.read_json(paths.path("state", "publication-last.json"), {}) or {},
            "budget_caps_enabled": reflect.dollar_caps_enabled(),
            "unknown_cost_calls_this_month": unknown_costs,
+           "reserved_usd_this_month": round(reserved, 4),
            "monthly_cost_complete": unknown_costs == 0,
            "recent_autonomy": store.read_json(paths.path("state", "autonomy-last.json"), {}) or {},
            "recent_improvement": store.read_json(paths.path("state", "improvement-last.json"), {}) or {}}
@@ -63,6 +66,8 @@ def status(as_json=False):
     print(f"  pending items: {out['pending_review']}   brief: {out['brief_chars']} chars ({len(ids)} lines)")
     usage = (f"known usage this month: ${out['usd_this_month']}; {unknown_costs} calls with unknown cost"
              if unknown_costs else f"spend this month: ${out['usd_this_month']}")
+    if reserved:
+        usage += f" (${reserved:.4f} reserved)"
     print(f"  sessions observed: {n_sessions}   {usage}")
     if out["recent_improvement"]:
         last = out["recent_improvement"]
@@ -84,6 +89,8 @@ def why(bid, as_json=False):
     if not b:
         raise SystemExit(f"no learning {bid}")
     if as_json:
+        if b.get("enforcer"):
+            b["enforcer"] = curate.enforcer(b)
         return _print(b, True)
     print(curate.line(b)[2:])
     print(f"  status={b['status']} scope={b['scope']} source={b['source']} severity={b.get('severity')}")
@@ -130,7 +137,8 @@ def list_review(as_json=False):
 
 def _golden(b, action):
     store.append_jsonl(paths.path("golden.jsonl"), {"ts": text.now(), "id": b["id"], "source": b.get("source"), "decision": action,
-                                                   "when": b["when"], "then": b["then"], "sessions": b.get("sessions", [])[:5]})
+                                                   "when": b["when"], "then": b["then"], "scope": b.get("scope"),
+                                                   "sessions": b.get("sessions", [])[:5]})
 
 
 def decide(item_id, action, note=""):
@@ -140,6 +148,8 @@ def decide(item_id, action, note=""):
             b = next((r for r in rows if r["id"] == item_id), None)
             if not b:
                 raise SystemExit(f"no learning {item_id}")
+            if action in ("skip", "never") or (action == "edit" and note):
+                curate.withdraw_actions(b)
             if action in ("apply", "edit"):
                 if action == "edit" and note:
                     b["when"], b["then"] = curate.split_when_then(text.redact(note, 400))
@@ -149,13 +159,14 @@ def decide(item_id, action, note=""):
                 b["status"] = "candidate"
             elif action == "never":
                 b["status"] = "rejected"
-                store.append_jsonl(paths.path("never.jsonl"), {"id": item_id, "text": f"{b['when']} {b['then']}"})
+                store.append_jsonl(paths.path("never.jsonl"), {"id": item_id, "scope": b["scope"],
+                                                              "text": f"{b['when']} {b['then']}"})
             curate.save(rows)
             _golden(b, action)
         print(f"{item_id} → {b['status']}")
         store.git_commit(f"rsi: {action} {item_id}")
         return
-    with store.lock():
+    with store.job_lock():
         return _decide_proposal(item_id, action, note)
 
 
@@ -211,6 +222,8 @@ def main(args) -> int:
     for name in ("status", "review", "brief", "audit", "improve"):
         s = sub.add_parser(name)
         s.add_argument("--json", action="store_true")
+    s = sub.add_parser("scope-audit", help="Count historical cross-project references using current scopes, read-only")
+    s.add_argument("--json", action="store_true")
     s = sub.add_parser("analyze", help="Noise-filtered session, Delusional-mode, rule and RSI health analysis")
     s.add_argument("--days", type=int, default=30)
     s.add_argument("--json", action="store_true")
@@ -218,10 +231,15 @@ def main(args) -> int:
         s = sub.add_parser(name)
         s.add_argument("id")
         s.add_argument("--json", action="store_true")
-    s = sub.add_parser("proof", help="Record that a learning's check fails on the recorded mistake")
+    s = sub.add_parser("proof", help="Attach a self-reported note to a learning")
     s.add_argument("id")
     s.add_argument("evidence", nargs="+")
     s.add_argument("--level", choices=[l for l in curate.ENFORCER_LEVELS if l != "prose"], default="")
+    s = sub.add_parser("check", help="Measure a learning's regression, correction and near miss",
+                       epilog="Use -- followed by an explicit test or lint command")
+    s.add_argument("id")
+    s.add_argument("--phase", choices=["before", "after", "control"], required=True)
+    s.add_argument("--level", choices=curate.ENFORCER_LEVELS[:-1], default="test")
     s = sub.add_parser("decide")
     s.add_argument("id")
     s.add_argument("action", choices=["apply", "edit", "skip", "never"])
@@ -241,24 +259,33 @@ def main(args) -> int:
     s.add_argument("--dry-run", action="store_true")
     s = sub.add_parser("reflect")
     s.add_argument("--session", required=True)
+    command = []
+    if args[:1] == ["check"] and "--" in args:
+        end = args.index("--")
+        args, command = args[:end], args[end + 1:]
     a = ap.parse_args(args)
     if a.cmd == 'publish':
         from honey.rsi import publish
-        with store.lock():
-            _print(publish.run() if a.action == 'run' else publish.configure(a.action), a.json)
+        if a.action == "status":
+            _print(publish.configure(a.action), a.json)
+        else:
+            # Revocation is a local settings write. It can proceed while the job awaits a provider.
+            with store.lock() if a.action == "off" else store.job_lock():
+                _print(publish.run() if a.action == 'run' else publish.configure(a.action), a.json)
     elif a.cmd == "autonomy":
         from honey.rsi import autonomy
-        with store.lock():
-            if a.action != "status":
+        if a.action != "status":
+            with store.lock() if a.action == "off" else store.job_lock():
                 autonomy.configure(a.action == "on")
-            print("honey RSI autonomy " + ("enabled" if autonomy.enabled() else "disabled"))
+        print("honey RSI autonomy " + ("enabled" if autonomy.enabled() else "disabled"))
     elif a.cmd in (None, "status"):
         status(getattr(a, "json", False))
     elif a.cmd == "review":
-        list_review(a.json)
+        with store.job_lock():
+            list_review(a.json)
     elif a.cmd == "improve":
         from honey.rsi import autonomy, improve
-        with store.lock():
+        with store.job_lock():
             curated = curate.maintain()
             result = improve.run()
             applied = autonomy.run()
@@ -268,8 +295,18 @@ def main(args) -> int:
     elif a.cmd == "brief":
         txt, _ = curate.brief("claude", "")
         print(txt or "(no active learnings yet)")
+    elif a.cmd == "scope-audit":
+        from honey.rsi import digest
+        counts = digest.scope_audit()
+        if a.json:
+            _print(counts, True)
+        else:
+            print("Saved digests compared with current rule scopes (read-only)")
+            for field, count in counts.items():
+                print(f"  {field.replace('_', ' ')}: {count}")
     elif a.cmd == "audit":
-        found = review.audit()
+        with store.job_lock():
+            found = review.audit()
         if a.json:
             _print([{"id": p["id"], "title": p["title"], "status": p["status"]} for p in found], True)
         elif not found:
@@ -289,8 +326,16 @@ def main(args) -> int:
         if e is None:
             print(f"no learning {a.id}")
             return 1
-        print(f"{a.id}: {e['level']} check recorded ({'structure' if e['applied'] == 'structure' else 'still prose: pass --level'})")
+        print(f"{a.id}: self-reported note recorded ({e['applied']}). Use honey rsi check for measured evidence.")
         store.git_commit(f"rsi: proof {a.id}")
+    elif a.cmd == "check":
+        import subprocess
+        from honey.rsi import checks
+        try:
+            return checks.run(a.id, a.phase, a.level, command)
+        except (OSError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"check not recorded: {exc}")
+            return 1
     elif a.cmd == "decide":
         decide(a.id, a.action, a.text)
     elif a.cmd == "note":
@@ -305,7 +350,8 @@ def main(args) -> int:
         return bootstrap.run(a.dry_run)
     elif a.cmd == "coach":
         from honey.rsi import coach
-        print(coach.report())
+        with store.job_lock():
+            print(coach.report())
     elif a.cmd == "analyze":
         from honey.rsi import coach
         data = coach.analyze(days=max(1, a.days))
@@ -318,18 +364,22 @@ def main(args) -> int:
         print(json.dumps(weekly.run(), indent=1, default=str))
     elif a.cmd == "radar":
         from honey.rsi import radar
-        for p in radar.run(a.dry_run) or []:
+        with store.job_lock():
+            found = radar.run(a.dry_run)
+        for p in found or []:
             print(f"[{p.get('id', '')}] {p.get('title', p.get('file', ''))}")
     elif a.cmd == "costs":
         rows = store.read_jsonl(paths.path("costs.jsonl"))
         by = {}
         for c in rows:
             k = (c.get("ts", "")[:7], c.get("job"))
-            bucket = by.setdefault(k, {"usd": 0, "unknown": 0})
-            bucket["usd"] += c.get("usd") or 0
-            bucket["unknown"] += c.get("usd") is None
+            bucket = by.setdefault(k, {"usd": 0, "reserved": 0, "unknown": 0})
+            bucket["reserved" if c.get("estimated") else "usd"] += c.get("usd") or 0
+            bucket["unknown"] += c.get("usd") is None or bool(c.get("estimated"))
         for (m, j), v in sorted(by.items()):
             suffix = f" + {v['unknown']} calls with unknown cost" if v['unknown'] else ""
+            if v['reserved']:
+                suffix += f" (${v['reserved']:.4f} reserved)"
             print(f"{m} {j:10} ${v['usd']:.4f}{suffix}")
         unknown = sum(v['unknown'] for v in by.values())
         label = 'known subtotal' if unknown else 'total'
@@ -341,17 +391,21 @@ def main(args) -> int:
             print(f"[{g['id']}] {g['status']:9} {g['action']:5} /{g['regex']}/ fired={g.get('fired', 0)}  {g['message']}")
     elif a.cmd == "golden":
         from honey.rsi import golden
-        print(golden.run(a.dry_run))
+        with store.job_lock():
+            print(golden.run(a.dry_run))
     elif a.cmd == "revert":
         from honey.rsi import instructions
-        with store.lock():
+        with store.job_lock():
             print(instructions.revert(a.id))
     elif a.cmd == "catchup":
         from honey.rsi import reflect
         reflect.run_pending()
     elif a.cmd == "reflect":
         from honey.rsi import autonomy, digest, improve, reflect
-        with store.lock():
+        if not digest.session_files(a.session):
+            print("No matching session events.")
+            return 1
+        with store.job_lock():
             print(reflect.reflect_session(a.session, digest.load_events(a.session)))
             curate.maintain()
             improve.run()

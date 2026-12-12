@@ -152,9 +152,9 @@ def jaccard(a: str, b: str) -> float:
     return len(ta & tb) / len(ta | tb)
 
 
-def short_id(prefix: str, seed: str) -> str:
-    import hashlib
-    return prefix + "-" + hashlib.sha1(f"{seed}{time.time_ns()}".encode()).hexdigest()[:6]
+def short_id(prefix: str) -> str:
+    # Identical lessons can be created for separate projects in one clock tick.
+    return prefix + "-" + os.urandom(6).hex()
 
 
 def now() -> str:

@@ -84,7 +84,7 @@ class TaskEvidence(unittest.TestCase):
             self.event('UserPromptSubmit', prompt=prompt)
             self.assertEqual(self.state()['task']['mode'], 'execute', prompt)
         # Inspection that came from a question never traps a plain request.
-        for prompt in actions + ('i want white text on the buttons', 'the cta text should be white', 'continue'):
+        for prompt in actions + ('i want white text on the buttons', 'the cta text should be white'):
             self.event('UserPromptSubmit', prompt='why is the button text dark?')
             self.event('UserPromptSubmit', prompt=prompt)
             self.assertEqual(self.state()['task']['mode'], 'execute', prompt)
@@ -104,6 +104,34 @@ class TaskEvidence(unittest.TestCase):
         self.assertEqual(self.state()['task']['mode'], 'inspect')
         self.event('UserPromptSubmit', prompt='yes')
         self.assertEqual(self.state()['task']['mode'], 'execute')
+
+    def test_confirmation_keeps_the_proposed_goal_and_constraints_without_approval(self):
+        prompt = 'Can you fix the parser and push? Preserve the public API.'
+        self.event('UserPromptSubmit', prompt=prompt)
+        self.assertEqual(self.state()['task']['mode'], 'inspect')
+        self.event('UserPromptSubmit', prompt='Yes, please')
+        task = self.state()['task']
+        self.assertEqual(task['mode'], 'execute')
+        self.assertEqual(task['request'], prompt)
+        self.assertEqual(task['operation'], 'code')
+        self.assertEqual(task['constraints'], ['Preserve the public API.'])
+        self.assertEqual(task['approved_actions'], [])
+
+    def test_delivery_limits_narrow_a_task_without_replacing_its_goal(self):
+        self.event('UserPromptSubmit', prompt='Fix the parser, commit and push. Preserve the public API.')
+        self.check()
+        original = self.state()['task']
+        for prompt in ('Do not push.', "Continue, but don't commit."):
+            self.event('UserPromptSubmit', prompt=prompt)
+            task = self.state()['task']
+            for key in ('id', 'request', 'operation', 'checks', 'evidence'):
+                self.assertEqual(task[key], original[key])
+        self.assertFalse(task['approved_actions'])
+        self.assertEqual(task['constraints'], ['Preserve the public API.', 'Do not push.', "don't commit."])
+        self.event('UserPromptSubmit', prompt='Tell me what I can improve.')
+        self.event('UserPromptSubmit', prompt='Only inspect the parser')
+        self.event('UserPromptSubmit', prompt="Also don't deploy.")
+        self.assertEqual(self.state()['task']['mode'], 'inspect')
 
     def test_stop_gap_recorded_once_per_edit_turn_and_never_blocks(self):
         self.begin_code()
@@ -161,7 +189,7 @@ class TaskEvidence(unittest.TestCase):
                 self.assertEqual(task['checks'], ['verification'])
 
     def test_actual_app_removal_keeps_uninstall_checks(self):
-        for prompt in ('Uninstall VLC', 'Remove Example.app completely',
+        for prompt in ('Uninstall VLC', 'Remove Example.app completely', 'Remove "Example.app" completely',
                        'Remove the VLC app from my Mac', 'Remove this application',
                        'Remove /Applications/Example.app', 'Remove VLC.app and its helper files',
                        'Remove the application VLC', 'Remove the app VLC', 'Remove all apps except VLC'):
@@ -236,6 +264,120 @@ class TaskEvidence(unittest.TestCase):
         self.check(code=None, call='running')
         self.assertFalse(self.state()['task']['evidence'])
 
+    def test_only_latest_started_attempt_can_settle_a_check(self):
+        for latest, older in ((1, 0), (None, 0), (0, 1), (0, None)):
+            with self.subTest(latest=latest, older=older):
+                self.begin_code()
+                for call in ('early', 'late'):
+                    self.event('PreToolUse', tool_name='exec_command',
+                               tool_input={'cmd': 'python -m unittest'}, tool_use_id=call)
+                self.check(call='late', code=latest)
+                self.check(call='early', code=older)
+                result = json.loads(self.cli('status').stdout)
+                self.assertEqual(bool(result['missing_checks']), latest != 0)
+                self.assertNotEqual(self.cli('verify', '--check', 'verification', '--tool-call', 'early').returncode, 0)
+                if latest == 0:
+                    self.assertEqual(result['task']['evidence']['verification']['id'], 'late')
+                    self.assertEqual(self.cli('verify', '--check', 'verification', '--tool-call', 'late').returncode, 0)
+                if latest is None:
+                    self.check(call='late')
+                    self.assertFalse(json.loads(self.cli('status').stdout)['missing_checks'])
+
+    def test_start_replay_and_unknown_to_complete_respect_a_newer_attempt(self):
+        self.begin_code()
+        self.check(call='early', code=None)
+        self.check(call='late', code=1)
+        self.check(call='early', code=0)
+        self.assertIn('failed-or-incomplete-check', json.loads(self.cli('status').stdout)['missing_checks'])
+        self.check(call='latest')
+        self.event('PreToolUse', tool_name='exec_command', tool_input={'cmd': 'python -m unittest'}, tool_use_id='late')
+        self.assertFalse(json.loads(self.cli('status').stdout)['missing_checks'])
+
+    def test_anonymous_success_cannot_erase_an_identified_pending_or_failed_attempt(self):
+        self.begin_code()
+        self.event('PreToolUse', tool_name='exec_command',
+                   tool_input={'cmd': 'python -m unittest'}, tool_use_id='current')
+        self.check(call=None)
+        self.assertFalse(self.state()['task']['evidence'])
+        self.check(call='current', code=1)
+        self.check(call=None)
+        self.assertIn('failed-or-incomplete-check', json.loads(self.cli('status').stdout)['missing_checks'])
+        self.check(call='rechecked')
+        self.assertFalse(json.loads(self.cli('status').stdout)['missing_checks'])
+
+    def test_observed_attempt_match_requires_same_input_and_workspace(self):
+        self.begin_code()
+        for call, cmd, cwd in (('conflict', 'git diff --check', self.tmp.name),
+                               ('moved', 'python -m unittest', os.path.join(self.tmp.name, 'different'))):
+            self.event('PreToolUse', tool_name='exec_command', tool_input={'cmd': cmd, 'workdir': cwd},
+                       tool_use_id=call)
+            self.check(call=call)
+            self.assertFalse(self.state()['task']['evidence'])
+
+    def test_overlapping_manual_assertions_cannot_reuse_early_success(self):
+        self.event('UserPromptSubmit', prompt='Disable startup login items')
+        command = {'tool_name': 'exec_command', 'tool_input': {'cmd': 'test -f marker'}}
+        for call in ('early', 'late'):
+            self.event('PreToolUse', tool_use_id=call, **command)
+        self.event('PostToolUse', tool_use_id='late', tool_response={'exit_code': 1}, **command)
+        self.event('PostToolUse', tool_use_id='early', tool_response={'exit_code': 0}, **command)
+        self.assertNotEqual(self.cli('verify', '--check', 'startup', '--tool-call', 'early').returncode, 0)
+
+    def test_child_edit_invalidates_shared_parent_proof_but_child_check_cannot_replace_it(self):
+        self.begin_code()
+        self.check()
+        original = self.state()['task']['id']
+        self.event('UserPromptSubmit', agent_id='worker', prompt='Investigate the CSV export')
+        self.assertEqual(self.state()['task']['id'], original)
+        self.event('PostToolUse', agent_id='worker', tool_name='Edit',
+                   tool_input={'file_path': 'app.py'}, tool_use_id='child-edit')
+        self.assertIn('verification', json.loads(self.cli('status').stdout)['missing_checks'])
+        self.event('PostToolUse', agent_id='worker', tool_name='exec_command',
+                   tool_input={'cmd': 'python -m unittest'}, tool_response={'exit_code': 0}, tool_use_id='child-pass')
+        self.assertNotEqual(self.cli('verify', '--check', 'verification', '--tool-call', 'child-pass').returncode, 0)
+        self.assertFalse(self.state()['task']['evidence'])
+        self.check(call='integrated')
+        self.assertFalse(json.loads(self.cli('status').stdout)['missing_checks'])
+
+    def test_only_edits_touching_the_parent_workspace_invalidate_parent_proof(self):
+        self.begin_code()
+        self.check()
+        with TempHome() as other:
+            for event in ('PostToolUse', 'PostToolUseFailure'):
+                self.event(event, agent_id='child', cwd=other, tool_name='Edit',
+                           tool_input={'file_path': 'app.py'})
+            self.assertFalse(json.loads(self.cli('status').stdout)['missing_checks'])
+            self.event('PostToolUse', agent_id='child', cwd=other, tool_name='Edit',
+                       tool_input={'file_path': str(Path(self.tmp.name, 'app.py'))})
+            self.assertIn('verification', json.loads(self.cli('status').stdout)['missing_checks'])
+            self.check(call='after-edit')
+            self.event('PostToolUse', agent_id='child', cwd=other, tool_name='exec_command',
+                       tool_input={'cmd': 'touch "' + str(Path(self.tmp.name, 'app.py')) + '"'})
+            self.assertIn('verification', json.loads(self.cli('status').stdout)['missing_checks'])
+        for event, cmd in (('PostToolUse', 'touch app.py'), ('PostToolUseFailure', 'python modify.py')):
+            self.check(call='check-' + event)
+            self.event(event, agent_id='child', tool_name='exec_command', tool_input={'cmd': cmd})
+            self.assertIn('verification', json.loads(self.cli('status').stdout)['missing_checks'])
+
+    def test_late_mutation_still_invalidates_a_newer_check(self):
+        self.begin_code()
+        shell = dict(tool_name='exec_command', tool_input={'cmd': 'touch app.py'})
+        for call in ('slow', 'fast'):
+            self.event('PreToolUse', tool_use_id=call, **shell)
+        self.event('PostToolUse', tool_use_id='fast', tool_response={'exit_code': 0}, **shell)
+        self.check()
+        self.assertTrue(self.state()['task']['evidence'])
+        self.event('PostToolUse', tool_use_id='slow', tool_response={'exit_code': 0}, **shell)
+        self.assertFalse(self.state()['task']['evidence'])
+
+    def test_run_inspection_is_bookkeeping_and_never_issues_verification_credit(self):
+        from honey import tasks
+        for action in ('status', 'next', 'lessons', 'handoff'):
+            self.assertEqual(tasks.command_kind('honey run ' + action + ' --json'), 'read')
+        self.assertEqual(tasks.command_kind('honey run check --claim token -- pytest'), 'read')
+        for action in ('pause', 'resume', 'start', 'fail', 'claim', 'retry'):
+            self.assertNotIn(tasks.command_kind('honey run ' + action), ('read', 'check'))
+
     def test_different_passing_check_cannot_hide_a_failed_test(self):
         self.begin_code()
         self.check(code=1)
@@ -295,6 +437,51 @@ class TaskEvidence(unittest.TestCase):
         self.event('UserPromptSubmit', prompt='continue')
         self.assertEqual(self.state()['task']['id'], original['id'])
         self.assertIn('push', self.state()['task']['approved_actions'])
+
+    def test_continuation_cannot_promote_advice_to_execution(self):
+        self.event('UserPromptSubmit', prompt='Tell me what I can improve in this repo. Preserve the API.')
+        original = self.state()['task']
+        self.assertEqual(original['mode'], 'inspect')
+        for prompt in ('continue', 'Please resume the previous task', 'keep going', 'next', 'thanks', 'yes', 'yup'):
+            self.event('UserPromptSubmit', prompt=prompt)
+            self.assertEqual(self.state()['task'], original, prompt)
+        self.event('UserPromptSubmit', prompt='Implement all the changes I asked for')
+        updated = self.state()['task']
+        self.assertEqual(updated['mode'], 'execute')
+        self.assertNotEqual(updated['id'], original['id'])
+        self.assertFalse(updated['approved_actions'])
+
+    def test_side_questions_leave_the_original_contract_and_evidence_intact(self):
+        self.event('UserPromptSubmit', prompt='Fix the parser. Preserve the public API.')
+        self.check()
+        original = self.state()['task']
+        for prompt in ('all the changes I asked done?', 'Am i using persistent mode right',
+                       'how much time do you still need?', 'ETA', 'how much longer',
+                       'Have these changes been applied?', 'Is it working?', 'How did you verify it?',
+                       'Do I need to push anything?', 'Can you tell me if the tests passed?', 'Resume'):
+            self.event('UserPromptSubmit', prompt=prompt)
+            self.assertEqual(self.state()['task'], original, prompt)
+        self.event('UserPromptSubmit', prompt='How did that go? Now fix the other parser.')
+        self.assertNotEqual(self.state()['task']['id'], original['id'])
+
+    def test_quoted_instructions_are_neither_actions_nor_approvals(self):
+        self.event('UserPromptSubmit', prompt='Explain the example "First inspect. Deploy it now."')
+        self.assertEqual(self.state()['task']['mode'], 'inspect')
+        self.event('UserPromptSubmit', prompt='Add a test for this prompt.\n```txt\nCommit and push the code.\n```')
+        task = self.state()['task']
+        self.assertEqual(task['mode'], 'execute')
+        self.assertEqual(task['approved_actions'], [])
+
+    def test_unbound_followup_does_not_manufacture_unfinished_work(self):
+        self.event('UserPromptSubmit', prompt='Yes')
+        self.assertEqual(self.state()['task']['mode'], 'inspect')
+        self.event('UserPromptSubmit', prompt='Am i using persistent mode right')
+        task = self.state()['task']
+        self.assertEqual(task['mode'], 'inspect')
+        self.assertEqual(task['checks'], [])
+        self.event('UserPromptSubmit', session_id='other', prompt='Continue')
+        file = Path(self.tmp.name, 'state/sessions/codex-other.json')
+        self.assertEqual(json.loads(file.read_text())['task']['mode'], 'inspect')
 
     def test_unknown_mutating_shell_invalidates_previous_proof(self):
         self.begin_code()

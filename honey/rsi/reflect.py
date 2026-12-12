@@ -41,23 +41,28 @@ def _spent(costs, days) -> float:
     return sum(c.get("usd") or 0 for c in costs if c.get("ts", "") >= cutoff)
 
 
-def budget_block(engine: str):
+def budget_block(engine: str, *, amount=None):
     """Reason string if a paid call now would exceed a cap, else None."""
     b, costs = budgets(), store.read_jsonl(paths.path("costs.jsonl"))
+    reserve = b["reflection_usd"] if amount is None else amount
     today = time.strftime("%Y-%m-%d", time.gmtime())
     today_reflects = [c for c in costs if c.get("ts", "").startswith(today) and c.get("job") == "reflect"]
     # Failed calls (e.g. an account error) must not use up the day's successful reflections.
     if sum(1 for c in today_reflects if c.get("ok") is not False) >= b["max_reflections_per_day"]:
         return "daily reflection cap"
-    # Per engine: a broken primary account must not spend a healthy fallback's failure allowance.
-    # Rows without an engine (older logs) count against every engine.
-    if sum(1 for c in today_reflects if c.get("ok") is False and c.get("engine") in (None, engine)) \
-            >= b["max_failed_reflections_per_day"]:
-        return "daily reflection failure cap"
-    if dollar_caps_enabled() and _spent(costs, 7) + b["reflection_usd"] > b["weekly_usd"]:
+    if dollar_caps_enabled() and _spent(costs, 7) + reserve > b["weekly_usd"]:
         return "weekly budget"
-    if dollar_caps_enabled() and _spent(costs, 30) + b["reflection_usd"] > b["monthly_usd"]:
+    if dollar_caps_enabled() and _spent(costs, 30) + reserve > b["monthly_usd"]:
         return "monthly budget"
+    return _provider_block(engine, costs, b)
+
+
+def _provider_block(engine, costs, b):
+    # Jobs reserve different dollar amounts. Share only account-specific limits.
+    today = time.strftime("%Y-%m-%d", time.gmtime())
+    if sum(1 for c in costs if c.get("job") == "reflect" and c.get("ts", "").startswith(today)
+           and c.get("ok") is False and c.get("engine") in (None, engine)) >= b["max_failed_reflections_per_day"]:
+        return "daily reflection failure cap"
     if engine == "codex" and _codex_capped(costs, b):
         return "weekly codex run cap"
     return None
@@ -98,7 +103,11 @@ def healthy_engines() -> list:
 
 def engine() -> tuple:
     found = healthy_engines()
-    return found[0] if found else (None, None)
+    if not found:
+        return None, None
+    costs, b = store.read_jsonl(paths.path("costs.jsonl")), budgets()
+    # If all are blocked, leave the caller an actual engine for the cap reason.
+    return next((e for e in found if not _provider_block(e[0], costs, b)), found[0])
 
 
 def _child_env() -> dict:
@@ -117,12 +126,15 @@ def call_llm(system: str, user: str, schema: dict, max_usd: float, model: str = 
     found = [e for e in healthy_engines() if only in (None, e[0])]
     if not found:
         raise RuntimeError(f"no {only or 'claude or codex'} CLI found")
-    if only:
-        return _call_engine(*found[0], system, user, schema, max_usd, model)
     last = None
-    for i, (name, exe) in enumerate(found):
-        if i and name == "codex" and _codex_capped():
-            break
+    costs, b = store.read_jsonl(paths.path("costs.jsonl")), budgets()
+    for name, exe in found:
+        blocked = _provider_block(name, costs, b)
+        if blocked:
+            last = last or RuntimeError(blocked)
+            continue
+        if only:
+            return _call_engine(name, exe, system, user, schema, max_usd, model)
         try:
             return _call_engine(name, exe, system, user, schema, max_usd, model)
         except Exception as e:
@@ -161,20 +173,27 @@ def _call_engine(name, exe, system, user, schema, max_usd, model):
             return json.loads(f.read()), None, "codex"
 
 
+def _processing_log():
+    try:
+        with open(paths.path("processed.log"), encoding="utf-8") as lines:
+            for line in lines:
+                yield line.rstrip("\n").split("\t")
+    except FileNotFoundError:
+        return
+
+
 def _processed() -> dict:
     done = {}
-    for line in (open(paths.path("processed.log"), encoding="utf-8").read().splitlines() if os.path.exists(paths.path("processed.log")) else []):
-        parts = line.split("\t")
-        if len(parts) >= 4:
-            done[parts[1]] = int(parts[3]) if parts[3].isdigit() else 0
+    for parts in _processing_log():
+        if len(parts) >= 4 and parts[3].isdigit():
+            done[parts[1]] = int(parts[3])
     return done
 
 
 def _failures() -> dict:
     """Consecutive failed reflections per session; deferrals neither count nor reset."""
     out = {}
-    for line in (open(paths.path("processed.log"), encoding="utf-8").read().splitlines() if os.path.exists(paths.path("processed.log")) else []):
-        parts = line.split("\t")
+    for parts in _processing_log():
         if len(parts) >= 3 and not parts[2].startswith("deferred:"):
             out[parts[1]] = out.get(parts[1], 0) + 1 if parts[2].startswith(("failed:", "error:")) else 0
     return out
@@ -186,64 +205,139 @@ def _mark(key, status, upto, n_cand=0, usd=None) -> None:
         f.write(f"{text.now()}\t{key}\t{status}\t{upto}\t{n_cand}\t{usd if usd is not None else ''}\n")
 
 
-def due_sessions() -> list:
-    """Sessions that ended (or went idle) with new events since their last processing, oldest first."""
-    done = _processed()
+def _signature(files):
+    """Monthly fragments. A growing session must be checked even if its old fragment ended."""
     out = []
-    for fp in sorted(glob.glob(paths.path("events", "*", "*.jsonl")), key=os.path.getmtime):
-        key = os.path.basename(fp)[:-6]
-        state = store.read_json(paths.path("state", "sessions", key + ".json"), {}) or {}
-        if state.get("off") or state.get("rsi_off"):
+    for file in sorted(files):
+        try:
+            st = os.stat(file)
+        except FileNotFoundError:
             continue
-        if key in [k for k, _ in out]:
-            continue
-        rows = digest.load_events(key)
-        ended = any(r.get("e") == "end" for r in rows) or time.time() - os.path.getmtime(fp) > IDLE_HOURS * 3600
-        if ended and len(rows) > done.get(key, 0):
-            out.append((key, rows))
-    failures = _failures()
-    out.sort(key=lambda item: failures.get(item[0], 0))  # stable: failing sessions go behind fresh ones
+        out.append([os.path.basename(os.path.dirname(file)), st.st_ino, st.st_size, st.st_mtime_ns])
     return out
 
 
-def reflect_call(system: str, body: str, schema: dict, max_usd: float, key: str = ""):
-    """Try each installed engine in order; record each failed attempt. Raises the last error if all fail."""
+def _disabled(key):
+    state = store.read_json(paths.path("state", "sessions", key + ".json"), {}) or {}
+    return state.get("off") or state.get("rsi_off")
+
+
+def due_sessions() -> list:
+    return [(key, rows) for key, rows, _ in _due_batches()]
+
+
+def _due_batches() -> list:
+    """Index changed sessions and affected skills without copying prompts or commands."""
+    index = paths.path("state", "reflection-index.json")
+    cached = store.read_json(index, {})
+    if not isinstance(cached, dict):
+        cached = {}
+    done, failures = _processed(), _failures()
+    groups, updated, due = {}, {}, []
+    for fp in glob.glob(paths.path("events", "*", "*.jsonl")):
+        groups.setdefault(os.path.basename(fp)[:-6], []).append(fp)
+    for key, files in groups.items():
+        signature = _signature(files)
+        if not signature:
+            continue
+        last = max(s[-1] for s in signature)
+        idle = time.time() - last / 1e9 > IDLE_HOURS * 3600
+        saved = cached.get(key)
+        if (isinstance(saved, dict) and saved.get("files") == signature and type(saved.get("count")) is int
+                and type(saved.get("ended")) is bool and isinstance(saved.get("negative_skills"), list)):
+            updated[key] = saved
+            if saved["count"] <= done.get(key, 0) or not (idle or saved["ended"]):
+                continue
+        if _disabled(key):
+            continue
+        rows = digest.load_events(key)
+        if signature != _signature(digest.session_files(key)):
+            continue  # racing append, leave uncached
+        ended = any(r.get("e") == "end" for r in rows)
+        negatives = {r["name"].split(":")[-1] for r in rows if r.get("e") == "skill_outcome"
+                     and r.get("outcome") in ("neg", "misfire") and isinstance(r.get("name"), str)}
+        updated[key] = {"files": signature, "count": len(rows), "ended": ended, "negative_skills": sorted(negatives)}
+        if (ended or idle) and len(rows) > done.get(key, 0):
+            due.append((failures.get(key, 0), last, key, rows, signature))
+    if updated != cached:
+        store.write_json(index, updated)
+    return [(key, rows, signature) for _, _, key, rows, signature in sorted(due)]
+
+
+class BudgetExceeded(RuntimeError):
+    """All providers are capped, so this batch should be deferred without a failed attempt."""
+
+
+class SessionPaused(RuntimeError):
+    """The user paused learning before the next provider call."""
+
+
+def reflect_call(system: str, body: str, schema: dict, max_usd: float, key: str = "", *, job="reflect", model="haiku"):
+    """Try only eligible providers. Account for the actual attempt, even if the result goes stale."""
     candidates, last = healthy_engines() or [(None, None)], None
-    for i, (name, _) in enumerate(candidates):
-        if i and budget_block(name or ""):
-            break
+    attempt = 0
+    for name, _ in candidates:
+        if key and _disabled(key):
+            raise SessionPaused('session paused')
+        blocked = budget_block(name or "", amount=max_usd)
+        if blocked:
+            continue
+        attempt += 1
+        start = time.monotonic()
+        row = {"job": job, "attempt": attempt, "engine": name, "usd": None, "sid": key, "ok": False}
         try:
-            return call_llm(system, body, schema, max_usd, only=name)
+            result, usd, engine_name = call_llm(system, body, schema, max_usd, model=model, only=name)
+            row.update(ok=True, engine=engine_name, usd=usd, model=model)
+            return result, usd, engine_name
         except Exception as e:
             last = e
-            row = {"ts": text.now(), "job": "reflect", "engine": name, "usd": None, "sid": key, "ok": False}
             if _account_error(e):
                 row["err"] = "account"
+        finally:
+            row.update(ts=text.now(), duration_ms=int(1000 * (time.monotonic() - start)))
             store.append_jsonl(paths.path("costs.jsonl"), row)
-    raise last
+    raise last or BudgetExceeded(blocked)
 
 
-def reflect_session(key: str, rows: list) -> str:
+def reflect_session(key: str, rows: list, *, signature=None) -> str:
+    from honey.rsi import accounting
+    before = _signature(digest.session_files(key))
+    if signature is not None and before != signature:
+        return "deferred"  # another session changed while a preceding provider was running
     upto = len(rows)
     prev = _processed().get(key, 0)
-    new_rows = rows[prev:] if prev and prev < upto else rows
+    profile = store.read_json(paths.path("profile.json"), {}) or {}
+    committed = profile.get("reflected", {}).get(accounting.session_id(key), 0)
+    if prev < committed <= upto:
+        prev = committed
+        _mark(key, "recovered", prev)
+    if prev >= upto or _disabled(key):
+        return "skipped"
+    new_rows = rows[prev:]
     if not digest.worth_reflecting(new_rows):
-        curate.observe_only(key, new_rows)
+        curate.observe_only(key, new_rows, history=rows)
         _mark(key, "skipped:no-signal", upto)
+        return "skipped"
+    body, ids, meta = digest.build(key, new_rows, history=rows)
+    if meta.get("project_conflict"):
+        _mark(key, "skipped:conflicting projects", upto)
         return "skipped"
     name, _ = engine()
     blocked = budget_block(name or "")
     if blocked:
         _mark(key, f"deferred:{blocked}", prev)
         return "deferred"
-    body, ids, meta = digest.build(key, new_rows)
     store.write_json(paths.path("digests", key + ".json"), {"digest": body, "meta": meta})
     with open(os.path.join(HERE, "prompts", "reflector.md"), encoding="utf-8") as f:
         system = f.read()
     with open(os.path.join(HERE, "schemas", "reflection.schema.json"), encoding="utf-8") as f:
         schema = json.load(f)
     try:
-        result, usd, eng = reflect_call(system, body, schema, budgets()["reflection_usd"], key)
+        with store.unlocked():
+            result, usd, _ = reflect_call(system, body, schema, budgets()["reflection_usd"], key)
+    except (BudgetExceeded, SessionPaused) as exc:
+        _mark(key, f"deferred:{exc}", prev)
+        return "deferred"
     except Exception as e:
         reason = str(e)[:60].replace("\t", " ").replace("\n", " ")
         if _failures().get(key, 0) + 1 >= MAX_FAILURES:
@@ -251,24 +345,26 @@ def reflect_session(key: str, rows: list) -> str:
         else:
             _mark(key, "failed:" + reason, prev)
         return "failed"
-    store.append_jsonl(paths.path("costs.jsonl"), {"ts": text.now(), "job": "reflect", "engine": eng, "model": "haiku",
-                                                   "usd": usd, "sid": key, "ok": True})
-    curate.observe_only(key, new_rows)
-    stats = curate.apply_reflection(result, key, ids, meta)
+    if (_disabled(key) or before != _signature(digest.session_files(key))
+            or digest.build(key, new_rows, history=rows) != (body, ids, meta)):
+        _mark(key, "deferred:inputs changed", prev)
+        return "deferred"
+    curate.observe_only(key, new_rows, history=rows)
+    stats = curate.apply_reflection(result, key, ids, meta, commit_upto=upto)
     _mark(key, "ok", upto, stats.get("candidates", 0), usd)
     return "ok"
 
 
 def run_pending() -> None:
-    with store.lock(blocking=False) as got:
+    with store.job_lock(blocking=False) as got:
         if not got:
             return
         curate.drain_pending_notes()
-        for key, rows in due_sessions()[:MAX_PER_RUN]:
+        for key, rows, signature in _due_batches()[:MAX_PER_RUN]:
             try:
-                reflect_session(key, rows)
+                reflect_session(key, rows, signature=signature)
             except Exception as e:  # one bad session must not block the rest
-                _mark(key, "error:" + str(e)[:60].replace("\t", " "), 0)
+                _mark(key, "error:" + type(e).__name__, _processed().get(key, 0))
         curate.maintain()
         from honey.rsi import autonomy, improve
         improve.run()

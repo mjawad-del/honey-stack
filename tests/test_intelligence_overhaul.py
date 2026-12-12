@@ -182,6 +182,10 @@ class IntelligenceOverhaul(unittest.TestCase):
         b.update(violations=3, sessions=['claude-g1'])
         curate.save([b])
         self.event('PostToolUse', agent='claude', sid='g1', tool_name='Bash', tool_input={'command': 'git status'}, tool_response={'exit_code': 0})
+        event = next(r for r in self.events_for('claude-g1') if r.get('cmd') == 'git status')
+        curate.apply_reflection({'bullet_labels': [{'id': b['id'], 'label': 'violated', 'evidence': ['s1', 's2']}]},
+                                'claude-g1', {'s1': event, 's2': {'e': 'prompt', 'origin': 'user', 'q': 'List the files'}},
+                                {'agent': 'claude', 'injected_ids': [b['id']]})
         self.fake.write_text(json.dumps({'enforceable': False, 'regex': '', 'unless_prompt': '', 'message': '', 'action': 'warn'}), encoding='utf-8')
         calls = []
         from honey.rsi import reflect

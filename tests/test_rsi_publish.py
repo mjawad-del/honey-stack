@@ -87,10 +87,29 @@ class Publication(unittest.TestCase):
                 raise RuntimeError('GitHub temporarily unavailable')
             branch = args[args.index('--head') + 1]
             sha = self.git('ls-remote', 'origin', 'refs/heads/' + branch).split()[0]
-            self.prs = [{'url': 'https://github.com/example/honey/pull/1',
-                         'headRefOid': sha, 'state': 'OPEN'}]
+            self.prs = [self.pr(branch, sha)]
             return self.prs[0]['url']
         raise AssertionError(args)
+
+    def pr(self, branch, sha):
+        return {'url': 'https://github.com/example/honey/pull/1', 'headRefOid': sha, 'state': 'OPEN',
+                'headRepositoryOwner': {'login': 'example'}, 'headRepository': {'name': 'honey'},
+                'headRefName': branch, 'baseRefName': 'main', 'isCrossRepository': False, 'isDraft': False}
+
+    def test_same_sha_does_not_prove_repository_branch_base_or_url(self):
+        self.fail_create = True
+        self.run_publish()
+        saved = store.read_json(paths.path('proposals', 'p-test.json'))['publication']
+        pr = self.pr(saved['branch'], saved['sha'])
+        for fields in ({'headRepositoryOwner': {'login': 'foreign'}}, {'headRepository': {'name': 'other'}},
+                       {'headRefName': 'other-head'}, {'baseRefName': 'other-base'}, {'isCrossRepository': True},
+                       {'url': 'https://github.com/other/honey/pull/1'}, {'isDraft': True}):
+            with self.subTest(fields=fields):
+                self.prs = [dict(pr, **fields)]
+                result = self.run_publish()
+                self.assertEqual(len(result['blocked']), 1)
+                self.assertEqual(result['published'], [])
+        self.assertEqual(self.creates, 1)
 
     def test_automatic_pass_pushes_only_skill_without_private_history(self):
         self.write('notes.md', 'PRIVATE UNRELATED WORK\n')
@@ -167,6 +186,41 @@ class Publication(unittest.TestCase):
         self.assertIn('refusing to overwrite', result['blocked'][0]['reason'])
         self.assertTrue(self.git('ls-remote', 'origin', 'refs/heads/' + branch).startswith(changed))
         self.assertEqual(self.creates, 1)
+
+    def test_publication_disabled_after_query_prevents_push(self):
+        def revoke(*args):
+            result = self.gh(*args)
+            if args[:2] == ('pr', 'list'):
+                publish.configure('off')
+            return result
+        with mock.object(publish, 'gh', side_effect=revoke), store.job_lock():
+            result = self.run_publish()
+        self.assertEqual(result['published'], [])
+        self.assertTrue(result['blocked'])
+        self.assertFalse(self.git('ls-remote', 'origin', 'refs/heads/rsi/*'))
+        self.assertEqual(self.creates, 0)
+
+    def test_saved_publication_cannot_substitute_a_private_commit_on_retry(self):
+        with mock.object(publish, 'gh', side_effect=RuntimeError('interrupted before push')):
+            self.run_publish()
+        saved = store.read_json(paths.path('proposals', 'p-test.json'))
+        saved['publication']['sha'] = self.sha
+        publish.save(saved)
+        result = self.run_publish()
+        self.assertEqual(result['published'], [])
+        self.assertTrue(result['blocked'])
+        self.assertFalse(self.git('ls-remote', 'origin', 'refs/heads/rsi/*'))
+
+    def test_base_moving_after_preparation_stops_a_stale_push(self):
+        with mock.object(publish, 'gh', side_effect=RuntimeError('interrupted before push')):
+            self.run_publish()
+        tree = self.git('rev-parse', self.base + '^{tree}')
+        newer = self.git('commit-tree', tree, '-p', self.base, '-m', 'New remote base')
+        self.git('push', '-q', 'origin', newer + ':refs/heads/main')
+        result = self.run_publish()
+        self.assertEqual(result['published'], [])
+        self.assertTrue(result['blocked'])
+        self.assertFalse(self.git('ls-remote', 'origin', 'refs/heads/rsi/*'))
 
     def test_closed_pr_does_not_recreate_deleted_branch(self):
         self.fail_create = True
@@ -257,7 +311,8 @@ class Publication(unittest.TestCase):
     def test_new_skill_issue_title_omits_prompt_keywords(self):
         review.add(2, 'skill_new', 'New skill for repeated ask: acme deploy payroll staging',
                    '3 asks across 2 sessions with no skill invoked.', 'Draft it with the write-skill skill.',
-                   [{'q': 'deploy acme payroll to staging'}], 'cluster:acme,deploy,payroll,staging')
+                   [{'q': 'deploy acme payroll to staging', 'origin': 'user', 'sid': str(i), 'quarantined': False}
+                    for i in range(2)], 'cluster:acme,deploy,payroll,staging')
         self.run_publish()
         self.assertEqual(self.issue_creates, 1)
         issue = json.dumps(self.issues).lower()

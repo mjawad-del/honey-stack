@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import glob
+import json
 import os
 import re
 import time
 
 from honey import paths
+from honey.hashing import sha256
 from honey.rsi import curate, review, signals, store, text
 
 DELEGATED_REQUEST = re.compile(
@@ -26,7 +28,8 @@ def _sum(weekly: dict, weeks: list) -> dict:
     for k, w in weekly.items():
         if k.split(":")[0] in weeks:
             for f, v in w.items():
-                tot[f] = tot.get(f, 0) + v
+                if type(v) in (int, float):
+                    tot[f] = tot.get(f, 0) + v
     return tot
 
 
@@ -54,20 +57,23 @@ _SKILL_DESC_STOP = frozenset(
     "you your are is be do set up make get run check fix change".split())
 
 
-def _skill_index() -> dict:
+def _skill_index(root=None, *, digest=None) -> dict:
     """{skill_name: trigger_stems} read from skills/*/SKILL.md frontmatter."""
-    root = os.path.join(paths.source_repo(), "skills")
+    root = os.path.join(root or paths.source_repo(), "skills")
     index = {}
-    for fp in glob.glob(os.path.join(root, "*", "SKILL.md")):
+    for fp in sorted(glob.glob(os.path.join(root, "*", "SKILL.md"))):
         name = os.path.basename(os.path.dirname(fp))
         if name == "honey":
             continue
         try:
-            with open(fp, encoding="utf-8") as f:
-                head = f.read(1200)
+            with open(fp, "rb") as f:
+                raw = f.read() if digest is not None else f.read(1200)
         except OSError:
             continue
-        m = re.search(r'^description:\s*"?([^"\n]+)"?', head, re.M)
+        if digest is not None:
+            digest.update(name.encode() + b"\0" + sha256(raw).digest())
+        head = raw[:1200].decode("utf-8", "replace")
+        m = re.search(r'^description:\s*([^\n]+)', head, re.M)
         desc = m.group(1) if m else ""
         stems = (text.stem_tokens(name.replace("-", " ") + " " + desc) - _SKILL_DESC_STOP)
         if stems:
@@ -99,37 +105,186 @@ def match_existing_skill(quotes: list, skill_index: dict | None = None):
     return best_skill
 
 
-def _collect_clusters(days: int = 30) -> tuple:
-    """(unserved_clusters, missed_skill_clusters) for repeated user asks with no skill invoked."""
+_POLITE = re.compile(r"^(?:(?:please|pls|now|also|just|can you|could you|would you|will you)\b[\s,]+)+", re.I)
+_IDENTIFY = re.compile(r"^(?:what|how|why|which|where|when|who|is|are|can|could|did|does|do|was|were|"
+                       r"should|would|will|have|has|am|tell|explain|show me how|check (?:whether|if))\b", re.I)
+_NEGATED = re.compile(r"\b(?:do not|don['’]?t|never|must not|should not|without|not to|avoid|no need to)\b", re.I)
+_SHIP = re.compile(
+    r"(?:^|[,;.]\s*|\b(?:and|then)\s+)(?:please\s+)?"
+    r"(?:(?:open|create|make|raise|submit|prepare|merge|file)\s+(?:(?:a|an|the|new|draft|my|this)\s+)*(?:pr|pull request)\b"
+    r"|(?:commit|push|ship)\b(?!\s+(?:message|history|hash|log|status|notification|command)))", re.I)
+
+
+def _action(prompt):
+    """Filter quoted, negated, non-user and informational topics before matching skills."""
+    from honey import intent, recall
+    if (signals.origin(prompt) != "user" or text.injection_hit(prompt) or DELEGATED_REQUEST.search(prompt)
+            or set(signals.classify(prompt)) & {"continue", "accept", "directive", "note"}):
+        return ""
+    body = recall.action_text(text.strip_attachments(prompt)).strip()
+    action = _POLITE.sub("", body)
+    if (not action or intent.question_only(body) or intent.status_check(body)
+            or _IDENTIFY.match(action) or _NEGATED.search(action)
+            or action.lower().startswith(("attached file:", "attached image:"))):
+        return ""
+    return action
+
+
+def _route(action, index):
+    if not action:
+        return None
+    if "ship" in index and _SHIP.search(action):
+        return "ship"
+    direct = re.match(r"^(review|debug|verify|deploy|plan|test-design|triage|research|qa)\b", action, re.I)
+    if direct and direct[1].lower() in index:
+        return direct[1].lower()
+    match = match_existing_skill([action], index)
+    # Shared terms such as PR and commit are common in requests to read or explain.
+    return None if match == "ship" else match
+
+
+def route_skill(prompt: str, skill_index: dict | None = None):
+    """Return an advisory skill name, never a grant to act. No source checkout required."""
+    action = _action(prompt)
+    if not action:
+        return None
+    return _route(action, _skill_index(paths.REPO) if skill_index is None else skill_index)
+
+
+def new_skill_evidence(proposal, index, routes=None):
+    """Keep only clean actions without an existing route. Never change the source quotes."""
+    unserved = []
+    for ev in proposal.get("evidence") or []:
+        if (not isinstance(ev, dict) or ev.get("event") not in (None, "prompt")
+                or ev.get("quarantined") or ev.get("xc") or ev.get("origin") != "user"):
+            continue
+        if not isinstance(ev.get("sid"), str) or not ev["sid"] or not isinstance(ev.get("q"), str):
+            continue
+        action = _action(ev["q"])
+        if not action:
+            continue
+        skill = _route(action, index)
+        if skill:
+            if routes is not None:
+                routes.setdefault(skill, set()).add((ev["sid"], ev.get("ts"), ev["q"]))
+        elif match_existing_skill([action], index) != "ship":
+            unserved.append(dict(ev, q=text.redact(text.strip_attachments(ev["q"]), 300)))
+    return unserved if len({ev["sid"] for ev in unserved}) >= 2 else []
+
+
+def assess_demand(proposals, *, save=False):
+    """Revisit old requests before publication and drafting, including model refusals.
+
+    A covered finding is terminal for its exact evidence and skill set. Changing
+    either permits reconsideration. Local and GitHub decisions take precedence.
+    """
+    candidates = [p for p in proposals if p.get("type") == "skill_new" and not p.get("child")
+                  and p.get("status") in ("pending", "covered")]
+    if not candidates:
+        return {}, []
+    digest = sha256()
+    index = _skill_index(digest=digest)
+    eligible, covered = {}, {}
+    for pending in candidates:
+        row = pending.copy()
+        version = digest.copy()
+        version.update(json.dumps(row.get("evidence"), sort_keys=True).encode())
+        signature = version.hexdigest()
+        routes = {}
+        unserved = new_skill_evidence(row, index, routes)
+        for skill, examples in routes.items():
+            covered.setdefault(skill, set()).update(examples)
+        if row["status"] == "covered":
+            if row.get("coverage", {}).get("signature") == signature:
+                continue
+            row.pop("coverage", None)
+            row.pop("preparation", None)
+            row["status"] = "pending"
+        skipped = (row.get("preparation") or {}).get("skipped", "")
+        if (routes and not unserved) or str(skipped).startswith("no distinct skill"):
+            row.update(status="covered", coverage={"signature": signature, "skills": sorted(routes)})
+        elif unserved:
+            eligible[row["id"]] = unserved
+        if save and row != pending:
+            store.write_json(paths.path("proposals", row["id"] + ".json"), row)
+            pending.clear()
+            pending.update(row)
+    summary = [{"skill": name, "asks": len(rows), "sessions": len({key[0] for key in rows})}
+               for name, rows in sorted(covered.items())]
+    return eligible, summary
+
+
+def _turn(row):
+    return row.get("request_task", row.get("task")), row.get("t")
+
+
+def _sessions(days):
+    """Monthly fragments share a host-prefixed session key. Clip each event separately."""
     cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
+    now = text.now()
+    sessions, modes, prompts = {}, {}, set()
+    for fp in sorted(glob.glob(paths.path("events", "*", "*.jsonl"))):
+        key = os.path.basename(fp)[:-6]
+        for row in store.read_jsonl(fp):
+            if not isinstance(row, dict) or not isinstance(row.get("ts"), str) or row["ts"] > now:
+                continue
+            if row.get("e") == "start":
+                modes[key] = bool(row.get("delusional"))
+            if row["ts"] < cutoff:
+                continue
+            if row.get("e") == "prompt" and row.get("origin") == "user":
+                row.setdefault("delusional", modes.get(key, False))
+                if row.get("t") is not None:
+                    identity = (key, _turn(row))
+                    if identity in prompts:
+                        continue
+                    prompts.add(identity)
+            sessions.setdefault(key, []).append(row)
+    return sessions
+
+
+def _collect_clusters(days: int = 30, *, sessions=None, unobserved=None) -> tuple:
+    """Group repeated action requests. An unsupported tool makes a turn inconclusive."""
     index = _skill_index()
     asks = []
     missed_by_skill = {}
-    for fp in sorted(glob.glob(paths.path("events", "*", "*.jsonl"))):
-        rows = store.read_jsonl(fp)
-        skill_turns = {r.get("t") for r in rows if r.get("e") == "skill"}
+    for sid, rows in (sessions if sessions is not None else _sessions(days)).items():
+        skill_turns = {}
+        for row in rows:
+            if row.get("e") == "skill":
+                name = str(row.get("name") or "").strip().split(":")[-1]
+                skill_turns.setdefault(_turn(row), set()).add(name)
+        unknown = {_turn(r) for r in rows if r.get("coverage") is False}
         for r in rows:
+            turn = _turn(r)
+            if r.get("e") != "prompt" or r.get("origin") != "user" or r.get("xc"):
+                continue
             quote = text.strip_attachments(r.get("q", ""))
-            keywords = text.keywords(quote)
-            stems = text.stem_tokens(quote) - META_WORDS
-            if (r.get("e") == "prompt" and r.get("origin") == "user" and not r.get("xc")
-                    and r.get("ts", "") >= cutoff and r.get("t") not in skill_turns
-                    and quote and signals.origin(quote) == "user" and not text.injection_hit(quote)
-                    and len(set(keywords) - META_WORDS) >= 3 and not DELEGATED_REQUEST.search(quote)
-                    and not {"continue", "accept"} & set(signals.classify(quote))
-                    and not quote.strip().lower().startswith(("[attached image", "[attached file", "attached image:", "attached file:"))):
-                sid = os.path.basename(fp)[:-6]
-                evidence = {"sid": sid, "ts": r["ts"], "q": text.redact(r.get("q", ""), 300),
-                            "event": "prompt", "origin": r.get("origin"), "quarantined": bool(r.get("xc"))}
-                existing = match_existing_skill([quote], index)
-                if existing:
-                    bucket = missed_by_skill.setdefault(existing, {"skill": existing, "n": 0, "sessions": set(), "evidence": []})
+            action = _action(quote)
+            if not action:
+                continue
+            existing = _route(action, index)
+            used = skill_turns.get(turn)
+            if used and (not existing or existing in used or "" in used):
+                continue
+            if turn in unknown:
+                if existing and unobserved is not None:
+                    bucket = unobserved.setdefault(existing, {"n": 0, "sessions": set()})
                     bucket["n"] += 1
-                    if sid not in bucket["sessions"] and len(bucket["evidence"]) < 5:
-                        bucket["evidence"].append(evidence)
                     bucket["sessions"].add(sid)
-                else:
-                    asks.append((sid, set(keywords), stems, evidence))
+                continue
+            evidence = {"sid": sid, "ts": r["ts"], "q": text.redact(quote, 300),
+                        "event": "prompt", "origin": "user", "quarantined": False}
+            if existing:
+                bucket = missed_by_skill.setdefault(existing, {"skill": existing, "n": 0, "sessions": set(), "evidence": []})
+                bucket["n"] += 1
+                if sid not in bucket["sessions"] and len(bucket["evidence"]) < 5:
+                    bucket["evidence"].append(evidence)
+                bucket["sessions"].add(sid)
+            else:
+                keywords = set(text.keywords(action))
+                if len(keywords - META_WORDS) >= 3 and match_existing_skill([action], index) != "ship":
+                    asks.append((sid, keywords, text.stem_tokens(action) - META_WORDS, evidence))
     clusters = []
     for sess, kw, stems, evidence in asks:
         for c in clusters:
@@ -150,6 +305,8 @@ def _collect_clusters(days: int = 30) -> tuple:
     for c in qualified:
         quotes = [ev.get("q", "") for ev in c["evidence"]]
         skill = match_existing_skill(quotes, index)
+        if skill == "ship":
+            continue  # Never infer delivery by combining unrelated prompt fragments.
         if skill:
             bucket = missed_by_skill.setdefault(skill, {"skill": skill, "n": 0, "sessions": set(), "evidence": []})
             bucket["n"] += c["n"]
@@ -224,23 +381,34 @@ def report(weeks: int = 4) -> str:
             out.append(f"| {name} | {c.get('inv_user', 0) + c.get('inv_model', 0)} | {c.get('pos', 0) + c.get('worked', 0)} | "
                        f"{c.get('neg', 0) + c.get('failed', 0)} | {c.get('uncertain', 0)} | "
                        f"{c.get('misfire', 0)}/{c.get('missed', 0)} | {skill_status(c)} |")
-        out.append("Feedback records may include both observation and reflection of one turn. Uncertain records do not count toward patch candidates.")
+        out.append("Versioned feedback counts one outcome per turn. Uncertain records do not count toward patch candidates.")
     else:
         out.append("- No skill use observed yet.")
-    unserved, missed = _collect_clusters()
+    unknown = {}
+    unserved, missed = _collect_clusters(unobserved=unknown)
+    for name, row in sorted(unknown.items()):
+        out.append(f"- Invocation coverage unknown for {name} on {row['n']} asks in {len(row['sessions'])} sessions.")
     sugg = []
     for m in missed:
         sample = (m["evidence"][0].get("q", "")[:60] if m["evidence"] else "")
-        sugg.append(f"`{m['skill']}` did not trigger on {m['n']} matching asks across {len(m['sessions'])} sessions "
-                    f"(e.g. \"{sample}\") → tighten `{m['skill']}`'s trigger description instead of adding a new skill.")
+        sugg.append(f"No `{m['skill']}` invocation recorded on {m['n']} matching asks across {len(m['sessions'])} sessions "
+                    f"(e.g. \"{sample}\"). Check trigger coverage before changing the description.")
+    proposals = review.all_proposals()
+    queued = []
     for c in unserved:
         proposal = review.add(2, "skill_new", f"New skill for repeated ask: {' '.join(sorted(c['kw'])[:5])}",
                    f"{c['n']} asks across {len(c['sessions'])} sessions with no skill invoked.",
                    "Draft it with the write-skill skill, plus a should-fire eval from these asks.",
-                   c["evidence"], "cluster:" + ",".join(sorted(c["kw"])))
-        if proposal.get("status") == "pending":
+                   c["evidence"], "cluster:" + ",".join(sorted(c["kw"])), proposals=proposals)
+        if proposal.get("status") in ("pending", "covered") and proposal.get("evidence") != c["evidence"][:5]:
             proposal["evidence"] = c["evidence"][:5]
             store.write_json(paths.path("proposals", proposal["id"] + ".json"), proposal)
+        queued.append((proposal, c))
+    eligible, covered = assess_demand(proposals, save=True)
+    for row in covered:
+        out.append(f"- {row['skill']} covers {row['asks']} saved requests in {row['sessions']} sessions.")
+    for proposal, c in queued:
+        if proposal["id"] in eligible:
             sugg.append(f"You asked for \"{' '.join(sorted(c['kw'])[:6])}\" {c['n']}× across {len(c['sessions'])} sessions with no skill helping → "
                         "a small dedicated skill could make that one step (proposal queued).")
     for name, c in sc.items():
@@ -260,21 +428,35 @@ def report(weeks: int = 4) -> str:
                     "Review whether permission was already granted; the count alone does not establish unnecessary blocking.")
     out.append("\n## Suggestions")
     out += [f"{i}. {s}" for i, s in enumerate(sugg[:3], 1)] or ["- None with enough evidence yet."]
-    hold = [w for w in weekly.values() if w.get("holdout")]
     out.append("\n## RSI itself")
     by = {}
     for b in led:
         by[b.get("status")] = by.get(b.get("status"), 0) + 1
-    decided = [p for p in review.all_proposals() if p.get("status") in ("applied", "skipped", "never")]
-    acc = sum(p["status"] == "applied" for p in decided)
-    costs = store.read_jsonl(paths.path("costs.jsonl"))
-    month = sum(c.get("usd") or 0 for c in costs if c.get("ts", "").startswith(time.strftime("%Y-%m")))
-    out.append(f"- learnings: {by or 'none'}; review acceptance {acc}/{len(decided)}; spend this month ${month:.3f}")
+    decided = [p for p in proposals if p.get("status") in ("applied", "skipped", "never")]
+    manual = [p for p in decided if p.get("decision_source") == "human"]
+    automatic = sum(p.get("decision_source") == "automatic" for p in decided)
+    accepted = sum(p["status"] == "applied" for p in manual)
+    costs = [c for c in store.read_jsonl(paths.path("costs.jsonl")) if c.get("ts", "").startswith(text.now()[:7])]
+    spend, unknown = _costs(costs)
+    out.append(f"- learnings {by or 'none'}. Human review acceptance {accepted}/{len(manual)}, "
+               f"automatic {automatic}, unknown source {len(decided) - len(manual) - automatic}. "
+               f"Known spend this month ${spend:.3f} ({unknown} unknown costs).")
     prec = precision()
     if prec:
         out.append("- learning precision by source (applied / decided): " + ", ".join(f"{k} {v[0]}/{v[1]}" for k, v in prec.items()))
-    if hold:
-        out.append(f"- holdout sessions: {len(hold)}")
+    hosts = {key.partition(":")[2] for key in weekly if key.partition(":")[0] in _weeks(weeks)}
+    for host in sorted(hosts):
+        totals = _sum({k: w for k, w in weekly.items() if k.partition(":")[2] == host}, _weeks(weeks))
+        held, exposed = totals.get("holdout_turns", 0), totals.get("exposed_turns", 0)
+        h_corr, e_corr = totals.get("holdout_correction", 0), totals.get("exposed_correction", 0)
+        other = totals.get("user_turns", 0) - held - exposed
+        o_corr = totals.get("correction", 0) - h_corr - e_corr
+        if not (0 <= h_corr <= held and 0 <= e_corr <= exposed and 0 <= o_corr <= other):
+            out.append(f"- {host} holdout inconclusive. Inconsistent exposure counts.")
+            continue
+        out.append(f"- {host or 'unspecified'} corrections/turns: holdout {h_corr}/{held}, "
+                   f"exposed {e_corr}/{exposed}, other {o_corr}/{other}. "
+                   "Causal effect inconclusive without matched trials.")
     delu_turns, plain_turns = cur.get("delusional_turns", 0), cur.get("plain_turns", 0)
     if delu_turns or plain_turns:
         d_rate = round(10 * cur.get("delusional_correction", 0) / delu_turns, 2) if delu_turns else None
@@ -289,6 +471,12 @@ def report(weeks: int = 4) -> str:
     return txt
 
 
+def _costs(rows):
+    # An outstanding reservation is a budget commitment, not a known charge.
+    known = [r["usd"] for r in rows if not r.get("estimated") and type(r.get("usd")) in (float, int)]
+    return round(sum(known), 4), len(rows) - len(known)
+
+
 def analyze(days: int = 30) -> dict:
     """Noise-filtered session, Delusional-mode, rule-effectiveness, and RSI pipeline diagnostic report."""
     from honey import intent
@@ -300,50 +488,49 @@ def analyze(days: int = 30) -> dict:
         "delusional_off": {"sessions": 0, "turns": 0, "corrections": 0, "tight_scope": 0, "receipt_gaps": 0, "tool_calls": 0, "tool_fails": 0},
     }
     jit_hits = 0
-    for fp in glob.glob(paths.path("events", "*", "*.jsonl")):
-        rows = store.read_jsonl(fp)
-        if not rows or not any((r.get("ts") or "") >= cutoff for r in rows):
-            continue
+    sessions = _sessions(days)
+    for rows in sessions.values():
         sessions_total += 1
-        key = os.path.basename(fp)[:-6]
-        st = store.read_json(paths.path("state", "sessions", key + ".json"), {}) or {}
-        real_prompts = []
-        session_delu = any(r.get("e") == "start" and r.get("delusional") for r in rows) or bool(st.get("delusional"))
-        rg = tc = tf = 0
+        # A session may use both modes. Attribute tool/check events to the turn
+        # where they occurred, never to a mutable session setting read today.
+        seen_arms = set()
+        turns = {}
         for r in rows:
-            e = r.get("e")
-            if e == "prompt":
-                q = text.strip_attachments(r.get("q") or "")
-                if r.get("origin") == "user" and q and signals.origin(q) == "user" and not DELEGATED_REQUEST.search(q):
-                    real_prompts.append(r)
-                else:
-                    noise_prompts += 1
-            elif e == "receipt_gap":
-                rg += 1
-            elif e == "tool":
-                tc += (r.get("metrics") or {}).get("tool_calls", 1)
-            elif e == "tool_fail":
-                tf += 1
-            elif e == "inject" and r.get("hook") == "UserPromptSubmit":
-                jit_hits += 1
-        if not real_prompts:
+            if r.get("e") != "prompt":
+                continue
+            q = text.strip_attachments(r.get("q") or "")
+            if not q or r.get("origin") != "user" or signals.origin(q) != "user" or DELEGATED_REQUEST.search(q):
+                noise_prompts += 1
+                continue
+            mode = "delusional_on" if r.get("delusional") else "delusional_off"
+            seen_arms.add(mode)
+            turns[_turn(r)] = mode
+            arm = arms[mode]
+            arm["turns"] += 1
+            if set(r.get("sig") or []) & signals.NEGATIVE or r.get("feedback_kind") in ("behavior", "requirement"):
+                arm["corrections"] += 1
+            if intent.tight_scope(q):
+                arm["tight_scope"] += 1
+        if not seen_arms:
             sessions_noise += 1
             continue
         sessions_real += 1
-        arm = arms["delusional_on" if session_delu else "delusional_off"]
-        arm["sessions"] += 1
-        arm["receipt_gaps"] += rg
-        arm["tool_calls"] += tc
-        arm["tool_fails"] += tf
-        for r in real_prompts:
-            q = r.get("q") or ""
-            sig = set(r.get("sig") or [])
-            t_arm = arms["delusional_on" if (r.get("delusional") or session_delu) else "delusional_off"]
-            t_arm["turns"] += 1
-            if sig & signals.NEGATIVE or r.get("feedback_kind") in ("behavior", "requirement"):
-                t_arm["corrections"] += 1
-            if intent.tight_scope(q):
-                t_arm["tight_scope"] += 1
+        for mode in seen_arms:
+            arms[mode]["sessions"] += 1
+        for r in rows:
+            mode = turns.get(_turn(r))
+            if mode is None:
+                continue
+            arm = arms[mode]
+            e = r.get("e")
+            if e == "receipt_gap":
+                arm["receipt_gaps"] += 1
+            elif e == "tool":
+                arm["tool_calls"] += (r.get("metrics") or {}).get("tool_calls", 1)
+            elif e == "tool_fail":
+                arm["tool_fails"] += 1
+            elif e == "inject" and r.get("hook") == "UserPromptSubmit":
+                jit_hits += 1
     for a in arms.values():
         t = a["turns"] or 1
         a["corrections_per_10"] = round(10 * a["corrections"] / t, 2) if a["turns"] else None
@@ -366,8 +553,10 @@ def analyze(days: int = 30) -> dict:
         rules_summary.append({"id": b["id"], "scope": b.get("scope"), "mode": mode, "injected": b.get("injected", 0),
                               "relevant": b.get("relevant", 0), "helpful": b.get("helpful", 0),
                               "violations": b.get("violations", 0), "when": b.get("when", "")[:80]})
-    unserved, missed = _collect_clusters(days)
+    unobserved = {}
+    unserved, missed = _collect_clusters(days, sessions=sessions, unobserved=unobserved)
     props = review.all_proposals()
+    _, covered = assess_demand(props)
     prop_counts = {}
     blocked_props = []
     for p in props:
@@ -376,21 +565,25 @@ def analyze(days: int = 30) -> dict:
         if st_p == "pending" and (p.get("attempt_state") == "blocked" or (p.get("preparation") or {}).get("error")):
             blocked_props.append({"id": p["id"], "type": p.get("type"), "title": p.get("title", "")[:70],
                                   "error": (p.get("preparation") or {}).get("error") or p.get("last_error", "")})
-    costs = [c for c in store.read_jsonl(paths.path("costs.jsonl")) if (c.get("ts") or "") >= cutoff]
+    now = text.now()
+    costs = [c for c in store.read_jsonl(paths.path("costs.jsonl")) if cutoff <= (c.get("ts") or "") <= now]
     cost_ok = sum(1 for c in costs if c.get("ok") is not False)
     cost_fail = sum(1 for c in costs if c.get("ok") is False)
-    cost_usd = round(sum(c.get("usd") or 0 for c in costs), 4)
+    cost_usd, unknown = _costs(costs)
     return {
         "days": days,
         "sessions": {"total": sessions_total, "real": sessions_real, "filtered_noise": sessions_noise,
                      "noise_prompts": noise_prompts, "jit_rule_injections": jit_hits},
         "delusional": {"verdict": delu_verdict, **arms},
         "rules": {"active": len(active_rules), "total": len(led), "top": rules_summary[:10]},
+        "covered_skills": covered,
+        "unobserved_skills": [{"skill": name, "asks": m["n"], "sessions": len(m["sessions"])}
+                              for name, m in sorted(unobserved.items())],
         "missed_skills": [{"skill": m["skill"], "asks": m["n"], "sessions": len(m["sessions"]),
                            "example": m["evidence"][0].get("q", "")[:80] if m["evidence"] else ""} for m in missed],
         "unserved_clusters": [{"keywords": sorted(c["kw"])[:5], "asks": c["n"], "sessions": len(c["sessions"])} for c in unserved],
         "rsi_health": {"proposals": prop_counts, "blocked": blocked_props[:8],
-                       "llm_calls": {"ok": cost_ok, "failed": cost_fail, "usd": cost_usd}},
+                       "llm_calls": {"ok": cost_ok, "failed": cost_fail, "usd": cost_usd, "unknown": unknown}},
     }
 
 
@@ -418,17 +611,25 @@ def format_analysis(data: dict) -> str:
             lines.append(f"| {r['id']} | {r['mode']} | {r['injected']} | {r['relevant']} | {r['helpful']} | {r['violations']} | {r['when'][:55]} |")
     else:
         lines.append("- No active rules yet.")
+    if data.get("covered_skills"):
+        lines.append("\n## Saved Requests Covered by Existing Skills")
+        for m in data["covered_skills"]:
+            lines.append(f"- {m['skill']} covers {m['asks']} asks across {m['sessions']} sessions.")
     if data["missed_skills"]:
         lines.append("\n## Missed Existing Skill Triggers")
         for m in data["missed_skills"]:
-            lines.append(f"- `{m['skill']}` missed {m['asks']}× across {m['sessions']} sessions (e.g. \"{m['example']}\")")
+            lines.append(f"- No `{m['skill']}` invocation recorded for {m['asks']} asks across {m['sessions']} sessions (e.g. \"{m['example']}\")")
+    if data.get("unobserved_skills"):
+        lines.append("\n## Unknown Invocation Coverage")
+    for m in data.get("unobserved_skills", []):
+        lines.append(f"- `{m['skill']}` unknown invocation coverage for {m['asks']} asks in {m['sessions']} sessions")
     if data["unserved_clusters"]:
         lines.append("\n## Genuine New-Skill Candidates")
         for c in data["unserved_clusters"]:
             lines.append(f"- {' '.join(c['keywords'])}: {c['asks']} asks across {c['sessions']} sessions")
     lines.append("\n## RSI Pipeline Health")
     lines.append(f"- proposals: {h['proposals'] or 'none'}")
-    lines.append(f"- LLM calls ({data['days']}d): {h['llm_calls']['ok']} ok, {h['llm_calls']['failed']} failed, ${h['llm_calls']['usd']:.4f} known spend")
+    lines.append(f"- LLM calls ({data['days']}d): {h['llm_calls']['ok']} ok, {h['llm_calls']['failed']} failed, ${h['llm_calls']['usd']:.4f} known spend, {h['llm_calls'].get('unknown', 0)} unknown costs")
     for b in h["blocked"]:
         lines.append(f"- blocked [{b['id']}] ({b['type']}): {b['title']} — {str(b['error'])[:120]}")
     return "\n".join(lines)

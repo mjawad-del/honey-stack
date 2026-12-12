@@ -246,7 +246,7 @@ class InstructionAutonomy(Isolated):
         curate.save([b])
         p = review.add(1, 'instr_' + action, 'audit', 'reason', 'fix', [], 'audit:' + line)
         p.update(edit={'file': 'claude', 'action': action, 'line': line, 'replacement': '- replaced'},
-                 bullet_ids=[b['id']])
+                 bullet_ids=[b['id']], bullet_versions={b['id']: curate.rule_version(b)})
         store.write_json(paths.path('proposals', p['id'] + '.json'), p)
         autonomy.configure(True)
         return p
@@ -255,7 +255,8 @@ class InstructionAutonomy(Isolated):
         p = self.proposal('remove', '- Never push to main', '# mine\n- Never push to main\n')
         out = autonomy.run()
         self.assertIn(p['id'], [d['id'] for d in out['deferred']])
-        self.assertIn('- Never push to main', open(os.path.join(self.claude, 'CLAUDE.md'), encoding="utf-8").read())
+        with open(os.path.join(self.claude, 'CLAUDE.md'), encoding='utf-8') as source:
+            self.assertIn('- Never push to main', source.read())
         self.assertEqual(store.read_json(paths.path('proposals', p['id'] + '.json'))['status'], 'pending')
 
     def test_autonomy_may_edit_lines_inside_the_managed_block(self):
@@ -263,7 +264,19 @@ class InstructionAutonomy(Isolated):
         p = self.proposal('edit', '- learned old', doc)
         out = autonomy.run()
         self.assertIn(p['id'], out['applied'])
-        self.assertIn('- replaced', open(os.path.join(self.claude, 'CLAUDE.md'), encoding="utf-8").read())
+        with open(os.path.join(self.claude, 'CLAUDE.md'), encoding='utf-8') as source:
+            self.assertIn('- replaced', source.read())
+
+    def test_legacy_audits_cannot_auto_edit_even_a_managed_line(self):
+        doc = f'# mine\n{instructions.BEGIN}\n- learned old\n{instructions.END}\n'
+        p = self.proposal('edit', '- learned old', doc)
+        p.pop('bullet_versions')
+        store.write_json(paths.path('proposals', p['id'] + '.json'), p)
+        out = autonomy.run()
+        self.assertEqual([item['id'] for item in out['blocked']], [p['id']])
+        self.assertIn('versioned', out['blocked'][0]['reason'])
+        with open(os.path.join(self.claude, 'CLAUDE.md'), encoding='utf-8') as source:
+            self.assertEqual(source.read(), doc)
 
 
 if __name__ == '__main__':

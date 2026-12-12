@@ -29,6 +29,10 @@ For the CLI subcommands below, run `honey rsi <sub>`. If `honey` isn't on PATH, 
 | note <text> | `honey rsi note <text> [--scope project\|claude\|codex\|skill:<name>]` | Confirm the saved id |
 | brief | `honey rsi brief` | Show the learned-preferences block every session gets |
 | audit | `honey rsi audit` | List toolkit misfires found in the current config |
+| scope-audit | `honey rsi scope-audit --json` | Count historical scope conflicts without editing the ledger |
+| check | `honey rsi check ID --phase before --level test -- COMMAND` | Require a failing test, the same passing test on the fix, then a different passing control on the fixed revision. Use `after` and `control` for the last two phases |
+| workspace lessons | `honey run lessons --json` | Explain eligible procedures, reported recoveries, use and retirement for this workspace |
+| later correction | `honey run feedback --run-id ID --outcome corrected` | Use the exact completed run for a confirmed correction, reopening (`reopened`) or reversion (`reverted`). This withdraws its advice without undoing source changes |
 | coach | `honey rsi coach` | Show the report as-is. It is evidence-based and cites the data behind each point |
 | analyze | `honey rsi analyze [--days 30] [--json]` | Show noise-filtered sessions, Delusional A/B impact, active rule enforcement, missed skill triggers and RSI pipeline health |
 | bootstrap | `honey rsi bootstrap --dry-run` first, then without `--dry-run` once the user agrees | It mines past sessions and memories into *proposed* learnings for one review |

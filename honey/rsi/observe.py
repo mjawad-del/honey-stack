@@ -40,18 +40,21 @@ def skill_invoked(ctx, name: str, by: str, via: str) -> None:
     name = (name or "").strip().lstrip("/$").split(':')[-1][:80]
     if not name:
         return
-    record(ctx, "skill", name=name, by=by, via=via)
+    from honey.rsi import revisions
+    version = revisions.skill_sha(name)
+    record(ctx, "skill", name=name, by=by, via=via, skill_sha=version)
     pend = ctx.state.setdefault("pending_skills", [])
     task = (ctx.state.get("task") or {}).get("id")
     pend[:] = [p for p in pend if (p["name"], p.get("task")) != (name, task)]
-    pend.append({"name": name, "t": ctx.state.get("turn", 0), "task": task})
+    pend.append({"name": name, "t": ctx.state.get("turn", 0), "task": task, "skill_sha": version})
     del pend[:-5]
 
 
-def attribution(ctx, prompt: str, sig: list) -> dict:
+def attribution(ctx, prompt: str, sig: list, *, task=...) -> dict:
     """A task match is required; explicit skill references may resolve a multi-skill task."""
     kind = _signals().feedback_kind(prompt, sig)
-    task = (ctx.state.get("task") or {}).get("id")
+    if task is ...:
+        task = (ctx.state.get("task") or {}).get("id")
     turn = ctx.state.get("turn", 0)
     eligible = [p for p in ctx.state.get("pending_skills", [])
                 if 1 <= turn - p["t"] <= WINDOW and p.get("task") == task]
@@ -62,15 +65,17 @@ def attribution(ctx, prompt: str, sig: list) -> dict:
         choices = set()
     selected = (next(iter(choices)) if len(choices) == 1 and kind in ("behavior", "accept")
                 and not text.injection_hit(prompt) else None)
-    return {"feedback_kind": kind, "attributed_skill": selected,
+    version = next((p.get("skill_sha") for p in eligible if p["name"].split(":")[-1] == selected), None)
+    return {"feedback_kind": kind, "attributed_skill": selected, "skill_sha": version,
             "attribution": "explicit" if selected and named else "single-task" if selected else "uncertain"}
 
 
-def attribute(ctx, sig: list, prompt: str = "", feedback=None) -> None:
+def attribute(ctx, sig: list, prompt: str = "", feedback=None, *, task=...) -> None:
     """Record uncertainty rather than distributing credit or blame across recent skills."""
-    feedback = feedback or attribution(ctx, prompt, sig)
+    feedback = feedback or attribution(ctx, prompt, sig, task=task)
     turn = ctx.state.get("turn", 0)
-    task = (ctx.state.get("task") or {}).get("id")
+    if task is ...:
+        task = (ctx.state.get("task") or {}).get("id")
     kind = feedback["feedback_kind"]
     keep = []
     seen = set()
@@ -95,6 +100,7 @@ def attribute(ctx, sig: list, prompt: str = "", feedback=None) -> None:
             outcome = "neutral"
         if outcome:
             record(ctx, "skill_outcome", name=p["name"], outcome=outcome, age=age,
+                   skill_sha=p.get("skill_sha"),
                    feedback_kind=kind, attribution=feedback["attribution"],
                    attributed_skill=feedback["attributed_skill"], task=p.get("task"))
         else:
@@ -102,7 +108,7 @@ def attribute(ctx, sig: list, prompt: str = "", feedback=None) -> None:
     ctx.state["pending_skills"] = keep
 
 
-def user_prompt(ctx, prompt: str, sig: list) -> None:
+def user_prompt(ctx, prompt: str, sig: list, *, previous_task=...) -> None:
     if ctx.state.get("off") or ctx.state.get("rsi_off"):
         return
     origin = _signals().origin(prompt)
@@ -110,12 +116,17 @@ def user_prompt(ctx, prompt: str, sig: list) -> None:
         return
     q = text.redact(text.strip_attachments(prompt), 300) if origin == "user" else None
     prev = ctx.state.get("tail") if sig and set(sig) & (_signals().NEGATIVE | {"error_paste"}) else None
-    feedback = attribution(ctx, prompt, sig)
+    # Feedback refers to the answer just received. Tools serve the incoming request.
+    request_task = (ctx.state.get("task") or {}).get("id")
+    if previous_task is ...:
+        previous_task = request_task
+    feedback = attribution(ctx, prompt, sig, task=previous_task)
     delu = bool(ctx.state.get("delusional") or ctx.state.get("delusional_once"))
-    record(ctx, "prompt", origin=origin, len=len(prompt or ""), sig=sig, q=q, prev=prev,
+    record(ctx, "prompt", task=previous_task, request_task=request_task,
+           origin=origin, len=len(prompt or ""), sig=sig, q=q, prev=prev,
            kw=text.keywords(q or ""), xc=True if origin == "user" and text.injection_hit(prompt) else None,
-           delusional=True if delu else None, **feedback)
-    attribute(ctx, sig, prompt, feedback)
+           delusional=delu, **feedback)
+    attribute(ctx, sig, prompt, feedback, task=previous_task)
 
 
 def user_skill_mentions(ctx, prompt: str) -> None:
@@ -147,6 +158,10 @@ def tool_used(ctx, payload: dict, event=None) -> None:
         skill_invoked(ctx, event["skill"], "model", "Skill")
     if isinstance(cmd, str) and cmd:
         fields["cmd"] = text.redact(cmd, 160)
+        fields["command_kind"] = event["kind"]
+        if event.get("call_id"):
+            from honey.hashing import sha256
+            fields["call"] = sha256(str(event["call_id"]).encode()).hexdigest()[:24]
         if loaded and event.get('exit_code') == 0 and ctx.agent == 'codex':
             # Printed paths or failed reads do not load skill instructions.
             try:

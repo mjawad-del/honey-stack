@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import glob
 import os
+import re
 
 from honey import paths
 from honey.rsi import curate, signals, store, text
@@ -12,6 +13,8 @@ LLM_WORTHY = {"correction", "still", "frustration", "error_paste", "directive"}
 
 
 def session_files(key: str) -> list:
+    if not isinstance(key, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", key):
+        return []
     return sorted(glob.glob(paths.path("events", "*", key + ".jsonl")))
 
 
@@ -30,16 +33,43 @@ def worth_reflecting(rows: list, min_turns: int = 3) -> bool:
     return turns >= min_turns and (sig or neg_skill or fails >= 3)
 
 
-def build(key: str, rows: list = None):
+def session_projects(rows, state):
+    projects = {r["proj"] for r in rows if r.get("e") == "start" and isinstance(r.get("proj"), str) and r["proj"]}
+    if isinstance(state.get("project"), str) and state["project"]:
+        projects.add(state["project"])
+    return projects
+
+
+def session_project(rows, state):
+    """A split batch must never infer an identity from the current working directory."""
+    projects = session_projects(rows, state)
+    return next(iter(projects)) if len(projects) == 1 else ""
+
+
+def build(key: str, rows: list = None, *, history=None, include_rules=True):
     """(digest_text, {signal_id: event}, meta). Corrections and notes are kept first if truncation is needed."""
     rows = rows if rows is not None else load_events(key)
-    start = next((r for r in rows if r.get("e") == "start"), {})
-    project = start.get("proj", "")
+    agent = key.split("-", 1)[0]
+    history = rows if history is None else history
     quarantined = any(r.get("xc") for r in rows)
     turns = sum(1 for r in rows if r.get("e") == "prompt")
     state = store.read_json(paths.path("state", "sessions", key + ".json"), {}) or {}
-    injected_ids = list(dict.fromkeys((state.get("brief_ids") or []) + (state.get("jit_ids") or [])))
-    ledger = {b["id"]: b for b in curate.load()}
+    projects = session_projects(history, state)
+    if len(projects) > 1:
+        return "Conflicting session projects", {}, {"agent": agent, "project": "", "identity_valid": False,
+                                                     "quarantined": True, "project_conflict": True,
+                                                     "injected_ids": [], "existing_ids": []}
+    project = next(iter(projects), "")
+    skills = sorted({r["name"].split(":")[-1] for r in rows if r.get("e") == "skill" and r.get("name")})
+    ledger = {b["id"]: b for b in (curate.load() if include_rules else [])
+              if curate.in_scope(b.get("scope"), agent, project, skills)}
+    shown = [ident for row in history if row.get("e") == "inject" for ident in (row.get("ids") or [])
+             if isinstance(ident, str)]
+    if not any(row.get("e") == "inject" for row in history):
+        shown = (state.get("brief_ids") or []) + (state.get("jit_ids") or [])
+    injected_ids = [i for i in dict.fromkeys(shown) if i in ledger and ledger[i].get("status") == "active"]
+    prefix = history[:len(history) - len(rows)]
+    first_seen = {i: 0 for r in prefix if r.get("e") == "inject" for i in (r.get("ids") or []) if i in injected_ids}
     lines, ids, priority = [], {}, []
     n = 0
     fails = {}
@@ -48,6 +78,10 @@ def build(key: str, rows: list = None):
         e = r.get("e")
         t = r.get("t", 0)
         line = None
+        if e == "inject":
+            for i in r.get("ids") or []:
+                if i in injected_ids:
+                    first_seen.setdefault(i, n)
         if e == "prompt" and (r.get("sig") or r.get("q")):
             line = f"t{t} user/{'+'.join(r.get('sig', [])) or 'plain'} \"{r.get('q', '')}\""
             if r.get("prev"):
@@ -58,6 +92,8 @@ def build(key: str, rows: list = None):
             line = f"t{t} skill {r.get('name')} by={r.get('by')}"
         elif e == "skill_outcome":
             line = f"t{t} skill-outcome {r.get('name')} = {r.get('outcome')}"
+        elif e == "tool" and injected_ids and r.get("cmd") and not r.get("xc"):
+            line = f"t{t} command (cite for a command violation) {text.redact(r['cmd'], 160)}"
         elif e == "tool_fail":
             k = (r.get("tool"), (r.get("err") or "")[:60])
             fails[k] = fails.get(k, 0) + 1
@@ -101,7 +137,8 @@ def build(key: str, rows: list = None):
     if existing:
         head.append("EXISTING RULES (update/supersede these by id rather than duplicating): " + " | ".join(
             f"{b['id']} [{b['status']}] WHEN {b['when']} THEN {b['then']}" for b in existing))
-    never = store.read_jsonl(paths.path("never.jsonl"))[-20:]
+    never = [r for r in (store.read_jsonl(paths.path("never.jsonl")) if include_rules else [])
+             if curate.in_scope(r.get("scope") or ledger.get(r.get("id"), {}).get("scope"), agent, project, skills)][-20:]
     if never:
         head.append("DO-NOT-PROPOSE: " + " | ".join(text.redact(x.get("text", ""), 120) for x in never))
     head.append("TIMELINE")
@@ -116,6 +153,59 @@ def build(key: str, rows: list = None):
                 break
             tail.insert(0, l)
             budget -= len(l) + 1
-        body = "\n".join(head + keep + ["… (earlier events truncated)"] + tail)
-    return body[:DIGEST_MAX], ids, {"project": project, "quarantined": quarantined, "turns": turns,
-                                     "upto": len(rows), "agent": key.split("-", 1)[0]}
+        selected = keep + ["… (earlier events truncated)"] + tail
+        body = "\n".join(head + selected)
+        remaining = DIGEST_MAX - len("\n".join(head))
+        visible = set()
+        for line in selected:
+            remaining -= len(line) + 1
+            if remaining < 0:
+                break
+            visible.add(line.partition(" ")[0])
+        ids = {sid: row for sid, row in ids.items() if sid in visible}
+    return body[:DIGEST_MAX], ids, {"project": project, "identity_valid": bool(project),
+                                     "quarantined": quarantined, "turns": turns, "injected_after": first_seen,
+                                     "start": len(history) - len(rows), "upto": len(history), "agent": agent, "skills": skills,
+                                     "injected_ids": injected_ids, "existing_ids": [b["id"] for b in existing]}
+
+
+def scope_audit() -> dict:
+    """Read-only impact estimate against today's ledger. Never return user text or project identifiers."""
+    ledger = {b['id']: b for b in curate.load() if isinstance(b, dict) and isinstance(b.get('id'), str)}
+    result = dict(digests=0, missing_project=0, recoverable_project=0, unresolved_project=0,
+                  foreign_references=0, retained_project_references=0, unknown_references=0,
+                  affected_digests=0, malformed_digests=0, ambiguous_project_rules=0, legacy_global_graduations=0)
+    for b in ledger.values():
+        scope = b.get('scope') or ''
+        if (scope in ('global', 'user') and b.get('status') == 'archived'
+                and '[graduated to instructions]' in (b.get('why') or '')
+                and not b.get('deliveries') and not b.get('withdrawn')):
+            result['legacy_global_graduations'] += 1
+        if scope.startswith('project:') and any('project:' + p != scope for p in b.get('projects', [])):
+            result['ambiguous_project_rules'] += 1
+    for file in glob.glob(paths.path('digests', '*.json')):
+        result['digests'] += 1
+        data = store.read_json(file)
+        key = os.path.basename(file)[:-5]
+        if (not isinstance(data, dict) or not isinstance(data.get('meta'), dict)
+                or not isinstance(data.get('digest'), str) or not re.fullmatch(r'[\w-]+', key)):
+            result['malformed_digests'] += 1
+            continue
+        saved = data['meta'].get('project')
+        project = session_project(load_events(key), {'project': saved})
+        result['missing_project'] += not bool(saved)
+        result['recoverable_project'] += not saved and bool(project)
+        result['unresolved_project'] += not bool(project)
+        header = data['digest'].split('\nTIMELINE', 1)[0]
+        before = result['foreign_references']
+        for line in header.splitlines():
+            if not line.startswith(('EXISTING RULES', 'ACTIVE RULES INJECTED')):
+                continue
+            for bid in re.findall(r'\bb-(?:[a-f0-9]{6}){1,2}\b', line):
+                scope = ledger.get(bid, {}).get('scope', '')
+                if not scope or (scope.startswith('project:') and not project):
+                    result['unknown_references'] += 1
+                elif scope.startswith('project:'):
+                    result['retained_project_references' if scope == 'project:' + project else 'foreign_references'] += 1
+        result['affected_digests'] += before != result['foreign_references']
+    return result

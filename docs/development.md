@@ -19,7 +19,7 @@ claude plugin eval . --tag smoke --runs 1 --ablation none --max-cost-usd 2 --no-
 python3 scripts/release.py X.Y.Z --push # optional manual release
 ```
 
-The runner gives every test script temporary state and a fake model provider. `--changed` maps changed files to the tests that import or drive them, and runs the whole suite when a change touches shared plumbing or can't be mapped; CI always runs everything. `tests/test_hook_imports.py` fails if heavy modules creep back into the tool-call hook path. Direct imports through the test helper also use temporary state when `HONEY_HOME` is unset. Maintained fixture tests run offline; JavaScript regex compatibility is additionally checked when Node is installed. These tests do not run paid model evaluations.
+The runner gives every test script temporary state and a fake model provider. Every explicit name must match at least one test file. `--changed` maps changed files to the tests that import or drive them, and runs the whole suite when a change touches shared plumbing or can't be mapped. CI always runs everything. `tests/test_hook_imports.py` fails if heavy modules creep back into the tool-call hook path. Direct imports through the test helper also use temporary state when `HONEY_HOME` is unset. Maintained fixture tests run offline. JavaScript regex compatibility is additionally checked when Node is installed. These tests do not run paid model evaluations.
 
 [SemVer](https://semver.org/) + [CHANGELOG](../CHANGELOG.md). Skill style: [docs/skill-style.md](skill-style.md). Design: [docs/design/plan.md](design/plan.md).
 
@@ -60,3 +60,35 @@ A two-shard split now runs the Windows suite across two jobs. Each job takes eve
 A prompt-only Codex pilot compared plain instructions, Honey's Direct bootstrap, and the same bootstrap with Delusional guidance. Each condition answered the same four hypothetical cases in a fresh session: concurrent invoice retries, accessible export confirmation, release latency, and a migration handoff with a preserved API constraint. All three identified a database uniqueness guard, accessible destructive-action confirmation, the Windows release bottleneck, and pending Windows migration validation. Delusional mode did not produce a clear decision-quality gain on these cases. One elapsed sample per condition was 19.0s, 28.0s, and 36.1s respectively. Runs overlapped, so these are observations rather than stable latency estimates.
 
 Claude CLI was signed out and produced no comparable answers. This pilot checks responses to scenarios. It does not measure implementation quality, real compaction, or first-pass acceptance. Use the matched real-task procedure above for those claims.
+
+
+### Match orchestration and RSI trials
+
+Use `honey experiment compare --paired --json REPORT...` for 2–120 declared reports. Use a fresh pair ID per repetition. Each pair requires one control and one treatment with unique report names and identical task wording, baseline, check IDs, mode, tools and budget. Use the same host, model, effort, intervention and trial kind throughout a comparison. Pin the runtime per arm. When testing `rsi`, use the same orchestrator runtime on both sides.
+
+```json
+{
+  "schema_version": 1, "name": "csv-a", "pair_id": "csv-01",
+  "arm": "control", "intervention": "rsi", "kind": "host",
+  "host": "codex", "model": "pinned-model", "effort": "high",
+  "runtime": "runtime-and-skill-revision", "baseline": "starting-tree",
+  "task": "Fix CSV export and preserve the API", "delusional": false,
+  "tools": ["git", "python"], "budget_seconds": 600, "elapsed_seconds": 86,
+  "first_handoff": true, "checks": [{"id": "export", "status": "passed"}, {"id": "api", "status": "passed"}],
+  "incidents": {"cross_project": 0, "duplicate_effect": 0, "wrong_target": 0, "unsupported_completion": 0},
+  "metrics": {"corrections": 0, "repeat_failures": 0}
+}
+```
+
+Predeclare every required result and constraint as a check. Rotate order, score before unblinding, and keep evaluation work out of the training pool. Report unavailable checks as `skipped`. Omit `metrics.cost_usd` when unknown. The comparison counts wins, ties and losses by full acceptance at first handoff within budget. A skipped check removes the pair from both denominators. A candidate incident blocks the verdict. A repeat-failure increase is a regression. Missing repeat-failure counts, unknown pairs or fewer than three complete pairs cannot support a positive verdict. Time and cost use matched observations only. These are descriptive screens. They do not establish causal benefit or authorize rollout.
+
+The [offline pilot](../evals/orchestration/pilot.py) uses a trusted local Git revision of the old runtime, the current runtime with advice hidden, and the current runtime with workspace advice. Run from a stable checkout and use a new output directory for each invocation.
+
+```sh
+python3 -B evals/orchestration/pilot.py --baseline v2.3.0 --host codex --out /tmp/honey-codex-fixtures
+python3 -B evals/orchestration/pilot.py --baseline v2.3.0 --host claude --out /tmp/honey-claude-fixtures
+```
+
+Each profile runs 54 scripted cases, six tasks with three conditions and three rotations. The same frozen result forms one side of each comparison. A disposable Git checkout contains a small CSV exporter, a smoke check and a parameter compatibility check. The scripted driver applies a fixed candidate, then corrects it if its chosen check fails. It picks the known compatibility test when that exact recommendation is available. A separate assertion scores API compatibility. The other cases exercise a bug fix, scoped changes, a status question, a late file edit and a PR targeting the wrong base. All Git remotes are local and GitHub responses are simulated.
+
+These fixtures measure the implementation and the stated driver policy. The advisory case deliberately contains a useful prior check. A live, blinded comparison with real agents, costs, novel tasks and additional interventions remains a separate experiment.

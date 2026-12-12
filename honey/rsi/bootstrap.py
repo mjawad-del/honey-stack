@@ -16,11 +16,15 @@ MAX_USD = 0.25
 
 def claude_memories() -> list:
     out = []
+    cwd = os.path.realpath(os.getcwd())
+    identities = {paths.project_slug(cwd), re.sub(r"[^A-Za-z0-9]", "-", cwd)}
     for fp in sorted(glob.glob(os.path.join(paths.claude_dir(), "projects", "*", "memory", "*.md"))):
-        if os.path.basename(fp) == "MEMORY.md":
+        proj = os.path.basename(os.path.dirname(os.path.dirname(fp)))
+        if proj not in identities or os.path.basename(fp) == "MEMORY.md":
             continue
         try:
-            s = open(fp, encoding="utf-8").read()
+            with open(fp, encoding="utf-8") as handle:
+                s = handle.read()
         except OSError:
             continue
         m = re.search(r"^\s*type:\s*(\w+)", s, re.M)
@@ -28,7 +32,6 @@ def claude_memories() -> list:
             continue
         desc = re.search(r'^description:\s*"?(.*?)"?\s*$', s, re.M)
         body = s.split("---", 2)[-1].strip()
-        proj = os.path.basename(os.path.dirname(os.path.dirname(fp)))
         out.append({"src": f"claude-memory:{proj}/{os.path.basename(fp)}", "project": proj, "type": m.group(1),
                     "text": text.redact((desc.group(1) if desc else "") + " — " + body, 700)})
     return out
@@ -37,7 +40,8 @@ def claude_memories() -> list:
 def codex_memories() -> list:
     fp = os.path.join(paths.codex_dir(), "memories", "memory_summary.md")
     try:
-        s = open(fp, encoding="utf-8").read()
+        with open(fp, encoding="utf-8") as handle:
+            s = handle.read()
     except OSError:
         return []
     m = re.search(r"^## User preferences\s*\n(.*?)(?=^## |\Z)", s, re.M | re.S)
@@ -71,10 +75,29 @@ def history_baseline() -> dict:
     return {"weeks": dict(sorted(weeks.items())[-26:]), "slash_distinct_days": top}
 
 
+def _sources():
+    # Codex exposes a personal preference section. Claude memory directories
+    # are workspace-specific. Never put another workspace into this import.
+    visible, size = [], 0
+    for it in claude_memories() + codex_memories():
+        line = f"[{len(visible)}] ({it['src']}) {it['text']}"
+        if size + len(line) > 40000:
+            break
+        visible.append(it)
+        size += len(line) + 1
+    return visible
+
+
 def run(dry: bool = False) -> int:
-    items = claude_memories() + codex_memories()
-    base = history_baseline()
-    found = review.audit()
+    with store.job_lock():
+        return _run(dry)
+
+
+def _run(dry):
+    with store.unlocked():
+        items = _sources()
+        base = history_baseline()
+    found = [] if dry else review.audit()
     projects = {i["project"] for i in items}
     print(f"Sources: {len(items)} memory items from {len(projects)} projects, "
           f"{sum(w['prompts'] for w in base['weeks'].values())} prompts of history, {len(found)} toolkit findings.")
@@ -89,7 +112,7 @@ def run(dry: bool = False) -> int:
         print("No memories to consolidate.")
         return 0
     from honey.rsi import reflect
-    blocked = reflect.budget_block(reflect.engine()[0] or "")
+    blocked = reflect.budget_block(reflect.engine()[0] or "", amount=MAX_USD)
     if blocked:
         print(f"Skipped consolidation: {blocked}.")
         return 1
@@ -98,25 +121,33 @@ def run(dry: bool = False) -> int:
     with open(os.path.join(HERE, "schemas", "consolidate.schema.json"), encoding="utf-8") as f:
         schema = json.load(f)
     user = "\n".join(f"[{i}] ({it['src']}) {it['text']}" for i, it in enumerate(items))[:40000]
-    result, usd, eng = reflect.call_llm(system, user, schema, MAX_USD, model="haiku")
-    store.append_jsonl(paths.path("costs.jsonl"), {"ts": text.now(), "job": "bootstrap", "engine": eng, "usd": usd, "ok": True})
+    with store.unlocked():
+        result, usd, eng = reflect.reflect_call(system, user, schema, MAX_USD, job="bootstrap")
+        unchanged = items == _sources()
+    if not unchanged:
+        print("Memory sources changed during consolidation. No proposals added.")
+        return 1
     added = 0
-    with store.lock():
-        rows = curate.load()
-        for r in (result or {}).get("rules", [])[:30]:
-            when, then = text.redact(r.get("when", ""), 120), text.redact(r.get("then", ""), 200)
-            srcs = [items[i] for i in r.get("sources", []) if isinstance(i, int) and 0 <= i < len(items)]
-            if not srcs or len(then) < 3 or text.injection_hit(when + " " + then) or curate.never_hit(when, then):
-                continue
-            if any(text.jaccard(b["when"] + " " + b["then"], when + " " + then) >= curate.MATCH for b in rows):
-                continue
-            scope = {"claude": "agent:claude", "codex": "agent:codex"}.get(r.get("scope"), "global")
-            ev = [{"sid": s["src"], "ts": text.now(), "q": s["text"][:300], "quarantined": False} for s in srcs[:5]]
-            b = curate.new_bullet(when, then, scope, "preference", "bootstrap", int(r.get("severity", 2)), ev, "proposed")
-            b["projects"] = sorted({s["project"] for s in srcs})
-            rows.append(b)
-            added += 1
-        curate.save(rows)
+    rows = curate.load()
+    for r in (result or {}).get("rules", [])[:30]:
+        when, then = text.redact(r.get("when", ""), 120), text.redact(r.get("then", ""), 200)
+        indices = r.get("sources", [])
+        scope = {"global": "global", "claude": "agent:claude", "codex": "agent:codex"}.get(r.get("scope"))
+        if not scope or not indices or any(type(i) is not int or not 0 <= i < len(items) for i in indices):
+            continue
+        srcs = [items[i] for i in indices]
+        if len(then) < 3 or text.injection_hit(when + " " + then) or curate.never_hit(when, then, scope):
+            continue
+        if any(b.get("scope") == scope and text.jaccard(b["when"] + " " + b["then"], when + " " + then) >= curate.MATCH
+               for b in rows):
+            continue
+        ev = [{"sid": s["src"], "ts": text.now(), "q": s["text"][:300], "quarantined": False} for s in srcs[:5]]
+        b = curate.new_bullet(when, then, scope, "preference", "bootstrap", int(r.get("severity", 2)), ev, "proposed")
+        b["projects"] = sorted({s["project"] for s in srcs})
+        rows.append(b)
+        added += 1
+    curate.save(rows)
     store.git_commit(f"rsi: bootstrap (+{added} proposed)")
-    print(f"Queued {added} proposed learnings (cost ${usd or 0:.4f} via {eng}). Next: /rsi review.")
+    usage = "cost unknown" if usd is None else f"${usd:.4f}"
+    print(f"Queued {added} proposed learnings ({usage} via {eng}). Next: /rsi review.")
     return 0

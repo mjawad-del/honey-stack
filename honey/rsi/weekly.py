@@ -10,7 +10,7 @@ from honey.rsi import autonomy, coach, curate, guards, instructions, patch, rada
 
 def run() -> dict:
     out = {}
-    with store.lock(blocking=False) as got:
+    with store.job_lock(blocking=False) as got:
         if not got:
             return {"skipped": "locked"}
         steps = (("maintain", curate.maintain), ("audit", lambda: len(review.audit())),

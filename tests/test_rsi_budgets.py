@@ -39,6 +39,28 @@ class BudgetControl(unittest.TestCase):
         self.assertEqual(reflect.budget_block('claude'), 'weekly budget')
         self.assertIn('weekly_usd', patch._budget_block())
 
+    def test_draft_fallback_has_distinct_attempts_including_failed_spend(self):
+        providers = [('claude', '/stub/claude'), ('codex', '/stub/codex')]
+        with mock.dict(os.environ, HONEY_FAKE_LLM=''), mock.object(reflect, 'engines', return_value=providers), \
+                mock.object(reflect, '_call_engine', side_effect=[RuntimeError('quota'), ({'ok': 1}, 0.05, 'codex')]):
+            self.assertEqual(patch._generate('system', 'user', {}), {'ok': 1})
+        costs = store.read_jsonl(paths.path('costs.jsonl'))
+        self.assertEqual([(r['job'], r['engine'], r['usd'], r['ok']) for r in costs], [
+            ('patch', 'claude', patch.PATCH_USD, False), ('patch', 'codex', 0.05, True)])
+        self.assertEqual(costs[0]['err'], 'account')
+        self.assertEqual([r['attempt'] for r in costs], [1, 2])
+        self.assertTrue(all('duration_ms' in row for row in costs))
+
+    def test_draft_fallback_rechecks_room_for_both_evaluations(self):
+        store.write_json(paths.path('config.json'), {'budgets': {'weekly_usd': 0.90}})
+        providers = [('claude', '/stub/claude'), ('codex', '/stub/codex')]
+        with mock.dict(os.environ, HONEY_FAKE_LLM=''), mock.object(reflect, 'engines', return_value=providers), \
+                mock.object(reflect, '_call_engine', side_effect=[RuntimeError('lost reply'), ({}, 0.01, 'codex')]) as call:
+            with self.assertRaisesRegex(RuntimeError, 'budget'):
+                patch._generate('system', 'user', {})
+        self.assertEqual(call.call_count, 1)
+        self.assertEqual(len(store.read_jsonl(paths.path('costs.jsonl'))), 1)
+
     def test_uncapped_draft_omits_provider_limit(self):
         self.disable_caps()
         with mock.dict(os.environ), mock.object(reflect, 'engines', return_value=[('claude', '/test/claude')]), \

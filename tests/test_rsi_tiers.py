@@ -9,7 +9,7 @@ from helpers import REPO, ctx_text, hook
 
 H = os.environ["HONEY_HOME"]
 sys.path.insert(0, REPO)
-from honey.rsi import coach, curate, guards, instructions, patch, radar, review, store, text
+from honey.rsi import coach, curate, digest, guards, instructions, patch, radar, review, store, text
 
 FAKE = os.path.join(tempfile.mkdtemp(), "fake.json")
 os.environ["HONEY_FAKE_LLM"] = FAKE
@@ -41,7 +41,8 @@ assert ps and ps[0]["type"] == "instr_line"
 subprocess.run([sys.executable, os.path.join(REPO, "bin", "honey"), "rsi", "decide", ps[0]["id"], "apply"], check=True, capture_output=True, env=dict(os.environ))
 doc = open(os.path.join(cdir, "CLAUDE.md"), encoding="utf-8").read()
 assert instructions.BEGIN in doc and "push only, no PR unless asked" in doc and "- keep this" in doc, doc
-assert curate.load()[0]["status"] == "archived"   # graduated out of the brief
+assert b['id'] not in curate.brief("claude", "")[1]  # only Claude has the instruction
+assert b['id'] in curate.brief("codex", "")[1]
 instructions.revert(ps[0]["id"])
 assert open(os.path.join(cdir, "CLAUDE.md"), encoding="utf-8").read() == "# mine\n- keep this\n"
 # LLM audit must quote an exact existing line
@@ -54,17 +55,21 @@ assert len(items) == 1 and items[0]["edit"]["line"] == "- keep this"
 
 # --- Tier 3: violated rule → verified guard → enforced in PreToolUse, unless the user asked
 b3 = curate.new_bullet("about to commit", "commit only when asked", "global", "preference", "observed", 3, [{"sid": "claude-g1"}], "active")
-b3.update(violations=2, sessions=["claude-g1"])
+b3.update(violations=1, sessions=["claude-g1"])
 curate.save([b3])
 for sid, cmd in (("g1", "git commit -m wip"), ("g2", "ls -la"), ("g2", "npm test")):
     hook("claude", {"session_id": sid, "cwd": "/tmp", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}})
+violation = next(r for r in digest.load_events("claude-g1") if r.get("cmd"))
+curate.apply_reflection({"bullet_labels": [{"id": b3["id"], "label": "violated", "evidence": ["s1", "s2"]}]},
+                        "claude-g1", {"s1": violation, "s2": {"e": "prompt", "origin": "user", "q": "No commit"}},
+                        {"agent": "claude", "injected_ids": [b3["id"]]})
 fake({"enforceable": True, "regex": r"^\s*git\s+commit\b", "unless_prompt": r"\bcommit\b", "message": "commit only when the user asked", "action": "block"})
 gp = guards.propose_all()
 assert gp and gp[0]["type"] == "guard", gp
 assert guards.load()[0]["verify"]["replay_hits"] == 1 and guards.load()[0]["verify"]["fp"] == 0
 pre = {"session_id": "g3", "cwd": "/tmp", "hook_event_name": "PreToolUse", "tool_name": "Bash", "tool_input": {"command": "git commit -m x"}, "permission_mode": "default"}
 assert hook("claude", pre) == {}    # proposed, not active yet
-guards.set_status(guards.load()[0]["id"], "active")
+guards.activate(guards.load()[0]["id"])
 hook("claude", {"session_id": "g3", "cwd": "/tmp", "hook_event_name": "UserPromptSubmit", "prompt": "fix the typo"})
 g = hook("claude", pre)["hookSpecificOutput"]
 assert "permissionDecision" not in g and "commit only when" in g["additionalContext"], g

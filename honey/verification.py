@@ -77,7 +77,9 @@ def snapshot(cwd):
 
 
 def valid(task, proof):
-    if proof.get('source') != 'runner' or not proof.get('success'):
+    if (proof.get('source') != 'runner' or not proof.get('success')
+            or type(proof.get('mutation')) is not int or type(task.get('source_mutation', 0)) is not int
+            or proof['mutation'] < task.get('source_mutation', 0)):
         return False
     try:
         return proof.get('snapshot') == snapshot(task['cwd'])
@@ -85,9 +87,9 @@ def valid(task, proof):
         return False
 
 
-def run(file, check, argv):
+def run(file, check, argv, *, execute=None, guard=None):
     from honey import tasks
-    if not argv or tasks.command_kind(shlex.join(argv)) != 'check':
+    if not tasks.check_argv(argv):
         raise ValueError('task run requires a recognized test, lint, typecheck or diff-check command')
     with filelock.exclusive(file + '.verification.lock'):
         with store.session_lock(file):
@@ -95,26 +97,36 @@ def run(file, check, argv):
             task = state.get('task') or {}
             if task.get('mode') != 'execute' or check not in task.get('checks', []):
                 raise ValueError('Choose a required check from an execution task')
+            if tasks.ownership_lost(state):
+                raise ValueError('Recovery ownership changed. Verify in the current session.')
+            if guard:
+                guard(task)
             before = snapshot(task['cwd'])
             ident = task['id']
             command = shlex.join(argv)
             fingerprint = hashlib.sha256(command.encode()).hexdigest()
+            attempt = 'run-' + str(time.time_ns())
+            generation = task['mutation']
+            tasks.begin_attempt(task, fingerprint, attempt)
             tasks._outcome(task, fingerprint, 'unknown')
             store.write_json(file, state)
         started = time.monotonic()
         try:
-            completed = subprocess.run(argv, cwd=task['cwd'], timeout=900)
-            code = completed.returncode
+            code = execute() if execute else subprocess.run(argv, cwd=task['cwd'], timeout=900).returncode
         except (OSError, subprocess.TimeoutExpired) as exc:
             code = 1
             print('Verification command failed: ' + str(exc))
         with store.session_lock(file):
             state = store.read_json(file, {}) or {}
             task = state.get('task') or {}
-            if task.get('id') != ident:
+            if task.get('id') != ident or tasks.ownership_lost(state):
                 raise ValueError('Task changed while verification was running; result not applied')
-            success = code == 0 and before == snapshot(task['cwd'])
-            proof = {'id': 'run-' + str(time.time_ns()), 'source': 'runner', 'snapshot': before,
+            if task.get('latest_attempts', {}).get(fingerprint) != attempt:
+                raise ValueError('Verification was superseded by a later attempt; result not applied')
+            if guard:
+                guard(task)
+            success = code == 0 and generation >= task.get('source_mutation', 0) and before == snapshot(task['cwd'])
+            proof = {'id': attempt, 'source': 'runner', 'snapshot': before,
                      'success': success, 'exit_code': code, 'mutation': task['mutation'], 'fingerprint': fingerprint,
                      'command': text.redact(command, 160), 'cwd': task['cwd'],
                      'duration_ms': round((time.monotonic() - started) * 1000)}
@@ -123,5 +135,6 @@ def run(file, check, argv):
             if success:
                 task['evidence'][check] = proof
             store.write_json(file, state)
-            print(('Verification passed: ' if success else 'Verification failed or source changed: ') + proof['id'])
+            if not execute:
+                print(('Verification passed: ' if success else 'Verification failed or source changed: ') + proof['id'])
             return 0 if success else 1
