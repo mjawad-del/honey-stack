@@ -69,16 +69,7 @@ export function createElasticIndicator(host, layer, { radius = 10, liquid = fals
     const initialBend = visibleBend;
     const pull = Math.min(1, Math.hypot(dx, dy) / 90);
 
-    // A long sidebar jump can cross several rows. Limit the extra length of
-    // the fill while letting its center travel the full distance.
-    const useWrap = wrap && fill;
-    const fromCenter = (from[start] + from[end]) / 2;
-    const toCenter = (target[start] + target[end]) / 2;
-    const travel = Math.abs(toCenter - fromCenter);
-    const targetSize = target[end] - target[start];
-    const stretchLimit = Math.min(travel, targetSize * 1.85);
-
-    if (useWrap) wrapFlight = {target, start, end};
+    if (wrap && fill) wrapFlight = {from, target, start, end};
 
     function tick(now) {
       const elapsed = Math.max(0, now - started);
@@ -96,24 +87,11 @@ export function createElasticIndicator(host, layer, { radius = 10, liquid = fals
         rect[edge] = from[edge] + (target[edge] - from[edge]) * progress;
       }
       const phase = elapsed / 550;
-      if (useWrap) {
-        const leading = 1 - (1 - Math.min(1, elapsed / 360)) ** 4;
-        const trailing = quarticInOut(phase);
-        const glide = (leading + trailing) / 2;
-        const center = fromCenter + (toCenter - fromCenter) * glide;
-        const fromSize = from[end] - from[start];
-        const size = fromSize + (targetSize - fromSize) * glide;
-        const stretch = stretchLimit * (leading - trailing);
-        rect[start] = center - (size + stretch) / 2;
-        rect[end] = center + (size + stretch) / 2;
-      }
-      const tension = useWrap
-        ? Math.min(1, travel / targetSize) * Math.sin(Math.PI * Math.sqrt(phase)) ** 2
-        : pull * Math.sin(Math.PI * phase) ** 2;
+      const tension = 5 * pull * Math.sin(Math.PI * phase) ** 2;
       const residual = (1 - phase) ** 3;
       paint(rect, {
-        x: initialBend.x * residual + (vertical ? (useWrap ? 18 : 10) * tension : 0),
-        y: initialBend.y * residual + (vertical ? 0 : 5 * tension)
+        x: initialBend.x * residual + (vertical ? tension : 0),
+        y: initialBend.y * residual + (vertical ? 0 : tension)
       });
       frame = requestAnimationFrame(tick);
     }
@@ -124,11 +102,16 @@ export function createElasticIndicator(host, layer, { radius = 10, liquid = fals
   function refresh() {
     if (wrapFlight && !motion.matches && selected?.getClientRects().length && host.contains(selected)) {
       const next = measure(selected);
-      const {target, start, end} = wrapFlight;
-      // A rail-width transition fires a resize on every frame. Keep the
-      // running vertical motion and retarget only its changing cross edges.
+      const {from, target, start, end} = wrapFlight;
+      // The rail already eases its width. Match it before paint without
+      // restarting the selection clock or easing the width a second time.
       if (next[start] === target[start] && next[end] === target[end]) {
+        const cross = start === "top"
+          ? { left: next.left, right: next.right }
+          : { top: next.top, bottom: next.bottom };
+        Object.assign(from, cross);
         Object.assign(target, next);
+        paint({ ...visibleRect, ...cross }, visibleBend);
         return;
       }
     }

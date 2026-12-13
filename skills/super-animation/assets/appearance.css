@@ -43,7 +43,7 @@
 :root[data-appearance=light] .sa-menu-track stop{stop-color:#dcefe4}
 :root[data-appearance=dark] :is(.sa-light-track,.sa-menu-track){background:var(--well);border-color:var(--rule);box-shadow:none}
 :root[data-appearance=dark] :is(.sa-light-track,.sa-menu-track) stop{stop-color:#354e45}
-:root[data-appearance=dark] .sa-glass-surface::backdrop{background:rgb(0 5 8 / 60%)}
+:root[data-appearance=dark] dialog.sa-glass-surface::backdrop{background:rgb(0 5 8 / 60%)}
 :root[data-appearance=dark] .sa-option-popup [data-active]{background:var(--selected);color:var(--ink)}
 
 /* The glass appearance uses smoked graphite navigation and frosted silver controls. */
@@ -90,7 +90,7 @@
   border-color:#65656949;
   box-shadow:inset 0 1px 0 white,inset 0 -1px 0 #ffffff9c,0 2px 6px #17171b19,0 18px 48px #17171b2e;
 }
-:root[data-appearance=glass] .sa-glass-surface::backdrop {background:rgb(24 24 27 / 24%)}
+:root[data-appearance=glass] dialog.sa-glass-surface::backdrop {background:rgb(24 24 27 / 24%)}
 :root[data-appearance=glass] .sa-option-popup [data-active] {color:white;background:var(--sa-accent-ink)}
 :root[data-appearance=glass] .sa-appearance label:has(:focus-visible) {outline-color:var(--sa-accent-ink)}
 :root[data-appearance=glass] .sa-appearance label:has(:checked) {color:var(--sa-accent-ink)}

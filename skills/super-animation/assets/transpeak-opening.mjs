@@ -24,21 +24,57 @@ export function bindTransPeakOpenings(root = document) {
   host.classList.add("sa-transpeak-motion");
   const reduced = matchMedia("(prefers-reduced-motion: reduce)");
   const running = new Map();
+  const nativeExit = CSS.supports("overlay: auto");
   function stop(panel) {
     const animations = running.get(panel);
     running.delete(panel);
     animations?.forEach(animation => animation.cancel());
   }
+  function track(panel, surface, children) {
+    const animations = [surface, ...children];
+    running.set(panel, animations);
+    surface.onfinish = () => { if (running.get(panel) === animations) stop(panel); };
+  }
   function onToggle(event) {
     const panel = event.target;
     if (!panel.matches?.(".sa-glass-surface:is([popover],dialog):not(.sa-drawer)")) return;
+    if (reduced.matches) return stop(panel);
+    const opening = running.get(panel);
+    if (event.newState === "closed") {
+      if (!opening || !nativeExit) return stop(panel);
+      // A CSS exit cannot inherit a cancelled spring. Keep the ink at its
+      // current opacity and fold the visible surface within the top-layer exit.
+      const { transform, opacity } = getComputedStyle(panel);
+      for (const animation of opening) animation.pause();
+      const exit = panel.animate([
+        { transform, opacity },
+        { transform: transform === "none" ? "scale(.96)" : transform + " scale(.96)", opacity: 0 }
+      ], { duration: 145, easing: "ease-out" });
+      track(panel, exit, opening);
+      return;
+    }
+    // Reopening during a discrete exit keeps the panel in the top layer.
+    // Start at the displayed scale and ink instead of replaying from zero.
+    const reversing = nativeExit && panel.getAnimations().some(a => a.transitionProperty === "overlay");
+    if (reversing) {
+      const { transform, opacity } = getComputedStyle(panel);
+      const ink = opening ? Array.from(panel.children, child => {
+        const { opacity, filter } = getComputedStyle(child);
+        return { child, opacity, filter };
+      }) : [];
+      stop(panel);
+      const resume = { duration: 180, easing: "cubic-bezier(.22,1,.36,1)" };
+      const surface = panel.animate([{ transform, opacity }, { transform: "none", opacity: 1 }], resume);
+      const children = ink.map(({ child, opacity, filter }) =>
+        child.animate([{ opacity, filter }, { opacity: 1, filter: "none" }], resume));
+      track(panel, surface, children);
+      return;
+    }
     stop(panel);
-    if (event.newState !== "open" || reduced.matches) return;
     const settings = { duration, easing: "linear" };
-    const animations = [panel.animate(surfaceFrames, settings)];
-    for (const child of panel.children) animations.push(child.animate(contentFrames, settings));
-    running.set(panel, animations);
-    animations[0].onfinish = () => { if (running.get(panel) === animations) stop(panel); };
+    const surface = panel.animate(surfaceFrames, settings);
+    const children = Array.from(panel.children, child => child.animate(contentFrames, settings));
+    track(panel, surface, children);
   }
   function stopAll() { for (const panel of running.keys()) stop(panel); }
   function onPreference() { if (reduced.matches) stopAll(); }

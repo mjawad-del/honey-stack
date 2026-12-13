@@ -40,7 +40,7 @@
     backdrop-filter:blur(16px) saturate(1.18);
   }
 }
-.sa-glass-surface::backdrop {background:rgb(5 23 24 / 25%)}
+dialog.sa-glass-surface::backdrop {background:rgb(5 23 24 / 25%)}
 .sa-glass-surface:is(dialog,[popover]) {
   --sa-fold:translateY(6px) scale(.96);
   transform-origin:var(--sa-origin-x,50%) var(--sa-origin-y,50%);
@@ -102,7 +102,7 @@ dialog.sa-glass-surface.sa-drawer {
 
 /* JS supplies the TransPeak spring only on opening. Drawer and exit transitions
    keep their own behavior. Native popovers/dialogs remain the top-layer owners. */
-.sa-transpeak-motion .sa-glass-surface[popover] {transform-origin:50% var(--sa-origin-y,0%)}
+.sa-transpeak-motion .sa-glass-surface[popover] {transform-origin:var(--sa-origin-x,50%) var(--sa-origin-y,0%)}
 .sa-transpeak-motion .sa-glass-surface:not(.sa-drawer):is(dialog[open],[popover]:popover-open) {
   transition-duration:0s;transform:none;opacity:1;
 }

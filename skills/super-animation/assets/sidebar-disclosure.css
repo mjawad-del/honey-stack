@@ -12,17 +12,43 @@
 .sa-rail-toggle .rail-icon-fill {transform-origin:4px 10px}
 .sa-rail-toggle[aria-expanded=false] .rail-icon-fill {transform:scaleX(.45);opacity:.7}
 
-.sa-rail-slot[data-compact] :is(.navlabel,.honey-wordmark,.profile > div) {display:none}
-.sa-rail-slot[data-compact] .sidebar :is(.brand,.profile,.navlink) {justify-content:center;gap:0;padding-inline:0}
 .sa-rail-slot[data-compact] .sidebar {padding-inline:8px}
-.sa-rail-slot[data-compact] .sidebar nav {padding:4px;border-radius:18px}
+.sa-rail-slot[data-compact] .sidebar nav {padding-inline:4px;border-radius:18px}
 @media (min-width:601px) {
   .sa-rail-slot {width:var(--sa-rail-width)}
   .sa-rail-slot[data-compact] {width:var(--sa-icon-rail-width)}
   .sa-rail-clip,.sa-rail-slot .sa-glass-rail {width:100%;height:100%}
-  .sa-rail-slot .brand,.sa-rail-slot .profile,.sa-rail-slot .navlink {white-space:nowrap}
+  /* Shrink the label with the rail. Swapping alignment or removing it on
+     click would center the icon in the full-width row for the first frame. */
+  .sa-rail-slot .sidebar :is(.brand,.profile,.navlink) {white-space:nowrap;justify-content:center}
+  .sa-rail-slot .sidebar :is(.navlabel,.honey-wordmark,.profile > div) {
+    flex:0 1 var(--sa-rail-width);
+    min-width:0;overflow:hidden;text-overflow:ellipsis;
+  }
+  .sa-rail-slot[data-compact] .sidebar :is(.brand,.profile,.navlink) {gap:0}
+  .sa-rail-slot[data-compact] .sidebar :is(.navlabel,.honey-wordmark,.profile > div) {
+    flex-basis:0px;opacity:0;visibility:hidden;transform:translateX(-6px);
+  }
+  @media (prefers-reduced-motion:no-preference) {
+    .sa-rail-slot {--sa-fold-time:420ms var(--rail-curve);transition:width var(--sa-fold-time)}
+    .sa-rail-slot .sidebar,.sa-rail-slot .sidebar nav {
+      transition:padding-left var(--sa-fold-time),padding-right var(--sa-fold-time),
+        border-radius var(--sa-fold-time);
+    }
+    .sa-rail-slot .sidebar :is(.brand,.profile,.navlink) {transition:gap var(--sa-fold-time)}
+    .sa-rail-slot .sidebar :is(.navlabel,.honey-wordmark,.profile > div) {
+      transition:flex-basis var(--sa-fold-time),opacity 180ms ease-out 110ms,
+        transform 240ms ease-out 90ms,visibility 0s;
+    }
+    .sa-rail-slot[data-compact] .sidebar :is(.navlabel,.honey-wordmark,.profile > div) {
+      transition:flex-basis var(--sa-fold-time),opacity 100ms ease-out,
+        transform 140ms ease-out,visibility 0s 100ms;
+    }
+  }
 }
 @media (max-width:600px) {
+  .sa-rail-slot[data-compact] .navlabel {display:none}
+  .sa-rail-slot[data-compact] .sidebar .navlink {gap:0;padding-inline:0}
   .sa-rail-slot[data-compact] .sidebar {padding-block:7px}
   .sa-rail-slot[data-compact] .sidebar .brand {display:none}
   .sa-rail-slot[data-compact] .sidebar nav {margin:0;grid-template-columns:repeat(8,minmax(0,1fr))}
@@ -49,7 +75,6 @@
 }
 .sa-rail-tip[hidden] {display:none}
 @media (prefers-reduced-motion:no-preference) {
-  .sa-rail-slot {transition:width 420ms var(--rail-curve)}
   .sa-rail-toggle .rail-icon-fill {transition:transform 200ms,opacity 200ms}
   .sa-rail-tip {animation:sa-tip-in 150ms cubic-bezier(.22,1,.36,1)}
   @keyframes sa-tip-in {from {opacity:0;transform:translateY(2px) scale(.97)}to {opacity:1;transform:none}}
