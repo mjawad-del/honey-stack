@@ -10,6 +10,8 @@ Successful main CI automatically versions and publishes releases. Manual release
 
 ## [Unreleased]
 
+## [2.5.0] - 2026-12-13
+
 ### Added
 - Versioned requirements, task and run amendments, and handoffs showing stale scopes, blocked assignments and the next check.
 - Optional failure controls for direct Python tests, observed check quality and separate proof-refresh budgets.
@@ -434,7 +436,8 @@ Six production-engineering skills, each with current (2026) reference files, dec
   - `/rsi coach`, `/rsi bootstrap`, the upstream radar, a golden suite and holdout sessions
 - `honey install | uninstall | doctor | sync`: dry-run first, recorded in a manifest, fully reversible.
 
-[Unreleased]: https://github.com/umararshad4/honey-stack/compare/v2.4.1...HEAD
+[Unreleased]: https://github.com/umararshad4/honey-stack/compare/v2.5.0...HEAD
+[2.5.0]: https://github.com/umararshad4/honey-stack/compare/v2.4.1...v2.5.0
 [2.4.1]: https://github.com/umararshad4/honey-stack/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/umararshad4/honey-stack/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/umararshad4/honey-stack/compare/v2.2.0...v2.3.0
