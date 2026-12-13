@@ -10,6 +10,11 @@ Successful main CI automatically versions and publishes releases. Manual release
 
 ## [Unreleased]
 
+## [2.4.1] - 2026-12-13
+
+### Changed
+- fix(super-animation): fill the viewport and smooth navigation (#120)
+
 ## [2.4.0] - 2026-12-12
 
 ### Added
@@ -421,7 +426,8 @@ Six production-engineering skills, each with current (2026) reference files, dec
   - `/rsi coach`, `/rsi bootstrap`, the upstream radar, a golden suite and holdout sessions
 - `honey install | uninstall | doctor | sync`: dry-run first, recorded in a manifest, fully reversible.
 
-[Unreleased]: https://github.com/umararshad4/honey-stack/compare/v2.4.0...HEAD
+[Unreleased]: https://github.com/umararshad4/honey-stack/compare/v2.4.1...HEAD
+[2.4.1]: https://github.com/umararshad4/honey-stack/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/umararshad4/honey-stack/compare/v2.3.0...v2.4.0
 [2.3.0]: https://github.com/umararshad4/honey-stack/compare/v2.2.0...v2.3.0
 [2.2.0]: https://github.com/umararshad4/honey-stack/compare/v2.1.1...v2.2.0
