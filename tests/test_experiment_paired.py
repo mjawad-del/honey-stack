@@ -14,7 +14,7 @@ def report(number, arm, check='passed', **options):
                baseline='same-start', delusional=False, elapsed_seconds=1, budget_seconds=120,
                tools=['git', 'python'], checks=[dict(id='accept', status=check)], host='codex',
                pair_id=f'p{number}', intervention='rsi', arm=arm, effort='high', runtime='v1',
-               kind='fixture', first_handoff=True,
+               kind='fixture', first_handoff=True, learning='shadow' if arm == 'control' else 'advisory',
                incidents=dict(cross_project=0, duplicate_effect=0, unsupported_completion=0, wrong_target=0))
     return dict(row, **options)
 
@@ -31,6 +31,14 @@ class Paired(unittest.TestCase):
             self.assertEqual(result.returncode, code, result.stderr)
             self.assertNotIn('Traceback', result.stderr)
             return json.loads(result.stdout) if code == 0 else result.stderr
+
+    def test_unobserved_intervention_cannot_win(self):
+        for mode in ('rsi', 'orchestration'):
+            rows = [report(i, arm, intervention=mode) for i in range(3) for arm in ('control', 'treatment')]
+            for row in rows:
+                row.pop('learning')
+            self.compare(*rows, code=2)
+        self.compare(report(1, 'control'), report(1, 'treatment', learning='shadow'), code=2)
 
     def test_score_by_first_handoff_excluding_unobserved_pairs(self):
         rows = []

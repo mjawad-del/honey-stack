@@ -360,7 +360,10 @@ class Run(unittest.TestCase):
         steps = [{'id':'api','writes':['data']}, {'id':'web','writes':['web']}]
         self.cli('start', '--plan', self.plan(steps), '--workers','2')
         proof = self.claim('a')
-        (self.repo / 'tests/slow.py').write_text('import time\ntime.sleep(1.5)\n')
+        (self.repo / 'tests/slow.py').write_text(
+            'import time\nfrom pathlib import Path\n'
+            'deadline = time.monotonic() + 20\n'
+            'while not Path("../release").exists() and time.monotonic() < deadline: time.sleep(.02)\n')
         call = self.command('check','--claim',proof['claim'],'--check','tests','--',sys.executable,'tests/slow.py')
         with subprocess.Popen(call, cwd=self.repo, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as p:
             import time
@@ -371,6 +374,7 @@ class Run(unittest.TestCase):
                 time.sleep(.02)
             self.assertEqual(self.claim('b')['step'], 'web')
             self.cli('pause')
+            (self.root / 'release').touch()
             out, err = p.communicate(timeout=10)
             self.assertEqual(p.returncode, 2, (out, err))
         late = self.cli('handoff')
@@ -587,7 +591,7 @@ class Run(unittest.TestCase):
         self.assertEqual(self.cli('next')['checks'],['tests'])
 
 
-    def delivery_fixture(self):
+    def delivery_fixture(self, from_task=False):
         from test_ship import FAKE_GH
         gh = self.root / 'gh.py'
         gh.write_text(FAKE_GH)
@@ -600,7 +604,13 @@ class Run(unittest.TestCase):
         self.git('switch', '-qc', 'topic')
         (self.repo / 'data').write_text('fixed')
         self.git('commit', '-qam', 'fix')
-        self.cli('start', '--goal', 'Fix CSV', '--base', 'staging')
+        if from_task:
+            subprocess.run([sys.executable, str(Path(REPO, 'bin/honey')), 'task', 'set', '--session', 'origin',
+                            '--mode', 'execute', '--request', 'Fix CSV', '--check', 'tests'], env=self.env,
+                           cwd=self.repo, check=True, capture_output=True)
+            self.cli('start', '--from-task', '--session', 'origin', '--base', 'staging')
+        else:
+            self.cli('start', '--goal', 'Fix CSV', '--base', 'staging')
         self.check(self.claim()['claim'])
         self.check(self.claim()['claim'], 'integration')
         return self.claim()['claim']
@@ -618,6 +628,23 @@ class Run(unittest.TestCase):
         self.cli('deliver', '--claim', token, '--publish', code=2)
         self.assertFalse(self.git('ls-remote', '--heads', 'origin', 'topic'))
         self.assertFalse((self.root/'pr.log').exists())
+
+    def test_pending_write_can_be_inspected_after_request_replacement(self):
+        token = self.delivery_fixture(from_task=True)
+        self.env['FAKE_INVISIBLE'] = '1'
+        result = self.cli('deliver', '--claim', token, '--publish', code=1)
+        self.assertEqual(result['steps'][-1]['effect']['state'], 'pending')
+        subprocess.run([sys.executable, str(Path(REPO, 'bin/honey')), 'task', 'set', '--session', 'origin',
+                        '--mode', 'inspect', '--request', 'Only inspect'], env=self.env, cwd=self.repo,
+                       check=True, capture_output=True)
+        self.env.pop('FAKE_INVISIBLE')
+        self.cli('deliver', '--claim', token, '--publish', code=2)
+        current = self.cli('reconcile')
+        self.assertEqual(current['steps'][-1]['effect']['state'], 'verified')
+        self.assertEqual(current['steps'][-1]['results'], {})
+        self.assertEqual(current['next']['action'], 'decision')
+        self.cli('finish', code=2)
+        self.assertEqual((self.root / 'pr.log').read_text().count('"create"'), 1)
 
     def test_pending_publish_cannot_be_retried_at_a_new_target(self):
         token = self.delivery_fixture()

@@ -132,6 +132,6 @@ def operate(args, file):
             raise ValueError('destination session has an active task in a different or unknown workspace')
         task = tasks.create(state, scope['request'], scope['mode'], scope['operation'], cwd,
                             scope['targets'], scope['checks'], read_only=scope['read_only'],
-                            task_constraints=scope['constraints'])
+                            task_constraints=scope['constraints'], contract=scope)
         store.write_json(file, state)
     return {'name': name, 'task': task, 'missing_checks': task['checks']}

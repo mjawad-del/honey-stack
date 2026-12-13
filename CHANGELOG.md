@@ -10,6 +10,14 @@ Successful main CI automatically versions and publishes releases. Manual release
 
 ## [Unreleased]
 
+### Added
+- Versioned requirements, task and run amendments, and handoffs showing stale scopes, blocked assignments and the next check.
+- Optional failure controls for direct Python tests, observed check quality and separate proof-refresh budgets.
+
+### Changed
+- Worktree-wide coordination, current task checks at completion and delivery, and session-specific mode and feedback attribution.
+- Matched A/B reports now require pair IDs. Advice requires current, applicable evidence and public skill suggestions need a reproducible example.
+
 ## [2.4.1] - 2026-12-13
 
 ### Changed

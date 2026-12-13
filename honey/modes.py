@@ -12,37 +12,128 @@ CONTROL = {"off", "on", "status", "default"}
 
 _CMD = re.compile(r"^(?:/(?:honey:)?honey|\$honey|@honey)(?:\s+(?P<args>.+))?$")
 _BARE = re.compile(r"^(?:honey\s+(?P<args>.+)|stop honey)$")
-DELUSIONAL = re.compile(r"\bdelusional\b", re.IGNORECASE)
+_HONEY = r"(?:(?:honey|/(?:honey:)?honey|\$honey|@honey)\s+)?"
 DELUSIONAL_COMMAND = re.compile(
-    r"\s*(?:(?:honey|/(?:honey:)?honey|\$honey|@honey)\s+)?"
-    r"delusional(?:\s+mode)?\s+(on|off|auto|status)[.!?]?\s*", re.IGNORECASE)
-DELUSIONAL_ONCE = re.compile(r"^\s*(?:honey\s+)?delusional\s+once\s*:\s*(?=\S)", re.IGNORECASE)
+    _HONEY + r"delusional(?:\s+mode)?\s+(on|off|auto|status)(?:[.!]|(?<=status)\?)?", re.I)
+DELUSIONAL_ONCE = re.compile(
+    r"^\s*" + _HONEY + r"delusional(?:\s+mode)?\s+once\s*:\s*(?=\S)", re.I)
 DELUSIONAL_TYPO = re.compile(
-    r"\s*(?:honey\s+)?(?:deluionsal|delusiona)\s+(?:mode(?:\s+on)?|on|off|auto|status)[.!?]?\s*", re.IGNORECASE)
-AUTO_DELUSIONAL = re.compile(
-    r"\b(?:10x|100x|moonshot|redesign|re-?architect|from scratch|big improvements?"
-    r"|make (?:it|this) (?:much |way |far |significantly )?(?:better|faster|smarter|more intelligent)"
-    r"|overhaul|rethink|breakthrough|ambitious|out(?:side)? (?:of )?the box|novel approach"
-    r"|architecture|bottleneck|optimi[sz](?:e|ation)|performance)\b", re.IGNORECASE)
-_ROUTINE_GIT = re.compile(r"^\s*(?:please\s+)?(?:commit|push|merge|open (?:a )?pr|create (?:a )?pr|resolve conflicts?|ship)\b", re.IGNORECASE)
+    r"\s*(?:honey\s+)?(?:deluionsal|delusiona)\s+(?:mode(?:\s+on)?|on|off|auto|status)[.!?]?\s*", re.I)
+
+_POLITE = r"(?:(?:can|could|would|will) you )?(?:please[ ,]+)?"
+_OFF = re.compile(_POLITE + r"(?:(?:disable|turn off|switch off) (?:the )?delusional(?: mode)?"
+                  r"|(?:turn|switch) (?:the )?delusional(?: mode)? off)(?: please)?[.!]?", re.I)
+_KEEP = re.compile(r"\b(?:not|never|don'?t) (?:(?:disable|turn off|switch off) (?:the )?delusional\b"
+                   r"|(?:turn|switch) (?:the )?delusional(?: mode)? off\b)")
+_VETO = re.compile(r"\b(?:no|not|never|don'?t|without|avoid|skip|disable|turn off|switch off)\b"
+                   r"[^.?!;\n]{0,60}\bdelusional\b|\bdelusional(?: mode)? (?:off|disabled)\b"
+                   r"|\bdelusional\b.{0,60}\b(?:don'?t|do not|never mind)[.!]?$")
+_AFFIRMATIVE = re.compile(
+    _POLITE + r"(?:(?:enable|activate|use|turn on|switch (?:to|on)|go into) (?:the )?delusional(?: mode)?"
+    r"|(?:turn|switch) (?:the )?delusional(?: mode)? on"
+    r"|(?:go|make (?:this|it)) delusional)"
+    r"(?=$|[.,!:;?]| (?:and|for|on|to|now|please|once|just|this|only|with)\b)"
+    r"|[/$](?:honey:)?perf delusional\b(?! (?:off|status|auto)\b)"
+    r"|delusional(?: mode)?:\s*\S")
+_ONCE = re.compile(r"\bonce\b|\b(?:this|one) (?:turn|reply|prompt|request|task) only\b|"
+                   r"\bfor this (?:turn|reply|response|prompt)\b|\b(?:just|only) for this\b")
+_SMALL = re.compile(r"\b(?:typos?|spelling|punctuation|whitespace|one[- ]line|(?:small|minimal|tiny|quick) (?:fix|change|patch|diff)"
+                    r"|(?:just|only) (?:fix|change|edit|update|rename|touch)|(?:fix|change|edit|update|rename|touch) only)\b")
+_ROUTINE = re.compile(r"\b(?:docs?|documentation|diagram|wording|readme|pull request|pr|guide)\b")
+_AMBITIOUS = re.compile(
+    _POLITE + r"(?:(?P<action>redesign|re-?architect|overhaul|rethink|optimi[sz]e|speed up)\b"
+    r"|(?:design|build|create|propose|plan|improve|make|find|remove|eliminate|achieve|aim for|rewrite|rebuild)\b"
+    r".{0,160}?\b(?P<goal>10x|100x|moonshot|architecture|from scratch|bottlenecks?|performance|"
+    r"breakthrough|ambitious|novel approach|(?:much |way |far |significantly )?(?:better|faster|smarter|more intelligent))\b)")
+
+
+def delusional_command(prompt: str):
+    """Only a standalone instruction may consume the whole prompt."""
+    p = " ".join((prompt or "").split())
+    command = DELUSIONAL_COMMAND.fullmatch(p)
+    if command:
+        return command[1].lower()
+    if _OFF.fullmatch(p):
+        return "off"
+    return None
+
+
+def _visible(prompt):
+    from honey import recall
+    return " ".join(recall.action_text(prompt).lower().replace("’", "'").split())
+
+
+def _inline(p):
+    if _KEEP.search(p):
+        return None
+    if _VETO.search(p):
+        return "veto"
+    if _AFFIRMATIVE.match(p) and (not p.endswith("?") or re.match(r"(?:can|could|would|will) you ", p)):
+        return "once" if _ONCE.search(p) else "on"
+    return None
 
 
 def requests_delusional(prompt: str) -> bool:
-    # Ignore quoted examples and fenced text. Keep the existing inline shortcut.
-    unquoted = re.sub(r'```[\s\S]*?(?:```|\Z)|`[^`]*`|"[^"]*"|^\s*>[^\n]*', '', prompt, flags=re.MULTILINE)
-    inquiry = re.match(r"\s*(?:what|why|how|is|does|can you explain|explain)\b", unquoted, re.IGNORECASE)
-    return not inquiry and bool(DELUSIONAL.search(unquoted))
+    """An affirmative request for persistent mode, never a mention or one-shot."""
+    command = delusional_command(prompt)
+    return command == "on" if command else _inline(_visible(prompt)) == "on"
+
+
+def _auto_reason(p):
+    from honey import intent
+    if len(p) < 24 or _ROUTINE.search(p) or intent.question_only(p):
+        return None
+    if p.endswith("?") and not re.match(r"(?:can|could|would|will) you ", p):
+        return None
+    if re.search(r"\b(?:delusional|not|never|don'?t)\b", p):
+        return None
+    match = _AMBITIOUS.match(p)
+    if match:
+        return match["action"] or match["goal"]
+    return None
 
 
 def requests_auto_delusional(prompt: str, *, tight_scope: bool = False) -> bool:
-    """True when `delusional auto` sees an open-ended design/optimization/leap prompt."""
-    if tight_scope:
-        return False
-    unquoted = re.sub(r'```[\s\S]*?(?:```|\Z)|`[^`]*`|"[^"]*"|^\s*>[^\n]*', '', prompt or '', flags=re.MULTILINE).strip()
-    if len(unquoted) < 24 or _ROUTINE_GIT.match(unquoted):
-        return False
-    inquiry = re.match(r"\s*(?:what|why|how|is|does|can you explain|explain)\b", unquoted, re.IGNORECASE)
-    return not inquiry and bool(AUTO_DELUSIONAL.search(unquoted))
+    from honey import intent
+    p = _visible(prompt)
+    return bool(not tight_scope and not intent.tight_scope(prompt) and not _SMALL.search(p) and _auto_reason(p))
+
+
+def end_delusional_turn(state: dict) -> None:
+    state.update(delusional_turn=False, delusional_delivery="off")
+    for key in ("delusional_once", "delusional_auto_turn",
+                "delusional_baseline", "delusional_baseline_task"):
+        state.pop(key, None)
+
+
+def begin_delusional_turn(state: dict, prompt: str, *, auto_allowed=True) -> str:
+    """Resolve effective mode before observers run, leaving saved preferences intact for one-shots."""
+    from honey import intent
+    end_delusional_turn(state)
+    once = DELUSIONAL_ONCE.match(prompt)
+    if once:
+        prompt = prompt[once.end():]
+    p = _visible(prompt)
+    action = _inline(p)
+    tight = intent.tight_scope(prompt) or _SMALL.search(p)
+    if once or action == "once":
+        state["delusional_once"] = True
+    if action == "veto" or tight:
+        if state.get("delusional") or state.get("delusional_once"):
+            state["delusional_delivery"] = "veto" if action == "veto" else "tight"
+        return prompt
+    if action == "on" and not once:
+        state.update(delusional=True, delusional_auto=False)
+    elif (auto_allowed and state.get("delusional_auto")
+          and not state.get("delusional") and not state.get("delusional_once")):
+        reason = _auto_reason(p)
+        if reason:
+            state.update(delusional_once=True, delusional_auto_turn=reason)
+    if state.get("delusional") or state.get("delusional_once"):
+        state["delusional_turn"] = True
+        full = state.get("delusional_once") or not state.get("delusional_guided")
+        state["delusional_delivery"] = "full" if full else "reminder"
+    return prompt
 
 
 def defaults() -> dict:
@@ -128,6 +219,8 @@ def apply_command(state: dict, args: list) -> str:
 def indicator(state: dict) -> str:
     """Show the active response mode, including the default."""
     badge = "🍯 HONEY · " + selected(state)
+    if state.get("delusional_delivery") in ("veto", "tight"):
+        return badge
     if state.get("delusional"):
         return badge + " · Delusional mode is on"
     if state.get("delusional_once"):
@@ -147,21 +240,24 @@ DELUSIONAL_GUIDANCE = (
     "reversible, and within user scope and permissions. Use a quick isolated probe when a bold bet is uncertain; if it fails its "
     "probe, use what you learned and move to the next feasible option.\n"
     "4. Same-oracle proof: never weaken or edit the measuring test or benchmark. Re-run the exact baseline command and full "
-    "suite after editing, report measured `before -> after` numbers plainly, treat extreme targets as aspirational, and state "
+    "suite after editing. For performance claims, have the benchmark emit a JSON object on stdout with metric, unit, "
+    "value, workload, input_size and environment. Report measured `before -> after` numbers "
+    "with the metric and both units (latency 100 ms -> 50 ms). Treat extreme targets as aspirational and state "
     "what remains unproven. For explicit extreme targets (`speed`, `delete`, `bugs`, `invariants`), apply `stretch` guardrails.")
 
 
 _BASELINE_CMD = re.compile(
-    r"(?:^|[;&|]\s*)(?:env\s+\S+=\S+\s+)*(?:time\s+)?"
-    r"(?:python3?|pytest|py\.test|node|npm|pnpm|yarn|bun|npx|uv|cargo|go|make|hyperfine|bench\b|wc\b)",
-    re.IGNORECASE,
-)
+    r"^(?:time\s+)?(?:"
+    r"(?:python3?|node|bun)\s+(?:-m\s+)?(?:[\w./-]*/)?(?:[\w-]*bench(?:mark)?[\w.-]*|pytest|unittest)"
+    r"|(?:npm|pnpm|yarn|bun|cargo|make)\s+(?:run\s+)?(?:bench(?:mark)?|test)"
+    r"|go\s+test|(?:pytest|py\.test|hyperfine|bench)|wc\s+-l)(?:\s|$)", re.I)
+_PROBE = re.compile(r"(?:^|\s)(?:--?(?:v|version|h|help)|version|--collect-only|--dry-run)(?:\s|$)", re.I)
 
 
 def is_baseline_command(command: str) -> bool:
-    """True when a pre-edit shell command plausibly measures a baseline (test, benchmark, or LOC check)."""
+    """Candidate only. A successful result with comparable measurements is still required."""
     cmd = (command or "").strip()
-    return bool(cmd) and bool(_BASELINE_CMD.search(cmd))
+    return bool(_BASELINE_CMD.match(cmd) and not _PROBE.search(cmd) and not re.search(r"[;&|<>$\n\r\x60]", cmd))
 
 
 def delusional_context(state: dict) -> str:
@@ -170,11 +266,14 @@ def delusional_context(state: dict) -> str:
 
 def delusional_turn_context(state: dict, *, full: bool = True, tight_scope: bool = False) -> str:
     """Compact on follow-up turns and tight-scope asks; full guidance on activation, once/auto, or compaction."""
-    if tight_scope:
+    if state.get("delusional_delivery") == "veto":
+        return f"Skip Delusional guidance for this turn. Begin the reply with `{indicator(state)}`."
+    if tight_scope or state.get("delusional_delivery") == "tight":
         return (f"Begin the reply with `{indicator(state)}`. "
                 "Tight scope requested: hold back 10x/blue-sky expansions on this turn and stick strictly to the stated ticket/ask.")
     if full:
-        return delusional_context(state)
+        reason = state.get("delusional_auto_turn")
+        return (f"Auto selected because the request targets {reason}. " if reason else "") + delusional_context(state)
     return (f"Begin the reply with `{indicator(state)}`. "
             "Keep Delusional mode anchored to measured baselines and real bottlenecks; keep routine steps minimal and strictly in scope.")
 
@@ -201,6 +300,8 @@ def render(agent: str, state: dict, template: str = None) -> str:
     router = "`$honey`" if agent == "codex" else "`/honey`"
     ask = "`request_user_input`" if agent == "codex" else "`AskUserQuestion`"
     body = text.format(router=router, indicator=indicator(state), mode=selected(state), ask=ask)
+    if state.get("delusional_delivery") in ("veto", "tight"):
+        return body
     return body + "\n\n" + DELUSIONAL_GUIDANCE if state.get("delusional") or state.get("delusional_once") else body
 
 

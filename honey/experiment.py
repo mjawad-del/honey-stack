@@ -23,7 +23,7 @@ def load(path):
     return validate(local.read_object(path, MAX_BYTES))
 
 
-def _metrics(data):
+def _metrics(data, *, require_primary_value=True):
     raw = data.get('metrics')
     if raw is None:
         metrics = {}
@@ -40,7 +40,9 @@ def _metrics(data):
     primary = data.get('primary_metric')
     if primary is not None:
         if (not isinstance(primary, dict) or set(primary) != {'name', 'direction'} or
-                primary['name'] not in metrics or primary['direction'] not in ('higher', 'lower')):
+                not isinstance(primary['name'], str) or not primary['name'].strip() or
+                (require_primary_value and primary['name'] not in metrics) or
+                primary['direction'] not in ('higher', 'lower')):
             raise ValueError('primary_metric requires name (present in metrics) and direction (higher or lower)')
         primary = {'name': primary['name'], 'direction': primary['direction']}
     return metrics, primary
@@ -52,7 +54,7 @@ def paired(data):
 
 def _validate_detail(data, *, trial=False):
     if not trial and paired(data):
-        raise ValueError('use --paired for intervention reports')
+        raise ValueError('use --ab or --paired for intervention reports')
     if type(data.get('schema_version')) is not int or data['schema_version'] != 1:
         raise ValueError('unsupported schema_version (expected integer 1)')
     for field in ('name', 'task', 'baseline', 'model'):
@@ -75,9 +77,18 @@ def _validate_detail(data, *, trial=False):
             raise ValueError('duplicate check id')
         ids.add(ident)
         counts[check['status']] += 1
-    metrics, primary = _metrics(data)
-    condition = (data['task'], data['baseline'], data['delusional'], ids)
     row = dict(name=data['name'], model=data['model'], elapsed_seconds=elapsed, **counts)
+    if trial:
+        budget = data.get('budget_seconds')
+        if 'budget_seconds' in data and (type(budget) is not int or budget <= 0):
+            raise ValueError('budget_seconds must be a positive integer')
+        code = data.get('agent_exit_code', 0)
+        if type(code) is not int:
+            raise ValueError('agent_exit_code must be an integer')
+        row['accepted'] = not (counts['failed'] or counts['skipped'] or code or
+                               (budget is not None and elapsed > budget))
+    metrics, primary = _metrics(data, require_primary_value=not trial or row['accepted'])
+    condition = (data['task'], data['baseline'], data['delusional'], ids)
     return condition, row, metrics, primary
 
 
@@ -139,91 +150,136 @@ def compare(files):
     return compare_data(reports)
 
 
-def _arm_summary(entries, metric_keys):
-    trials = len(entries)
-    full_pass = sum(1 for row, _ in entries if row['failed'] == 0 and row['skipped'] == 0)
+def _settings(data, ids):
+    """Compare all declared settings, including extra constraints supplied by a runner."""
+    variable = {'name', 'pair_id', 'arm', 'intervention', 'delusional', 'elapsed_seconds',
+                'agent_exit_code', 'checks', 'metrics', 'incidents', 'runtime'}
+    settings = {k: v for k, v in data.items() if k not in variable}
+    settings['checks'] = ids
+    if 'tools' in data:
+        tools = data['tools']
+        if (not isinstance(tools, list) or not 1 <= len(tools) <= 100
+                or any(not isinstance(t, str) or not t.strip() for t in tools) or len(set(tools)) != len(tools)):
+            raise ValueError('tools must list unique tool names')
+        settings['tools'] = sorted(tools)
+    return settings
+
+
+def _ab_entry(data):
+    (_, _, on, ids), row, metrics, _ = _validate_detail(data, trial=True)
+    ident = _string(data, 'pair_id')
+    if 'incidents' in data or 'first_handoff' in data:
+        raise ValueError('use --paired for first-handoff reports')
+    if row['elapsed_seconds'] > sys.float_info.max:
+        raise ValueError('elapsed_seconds out of comparison range')
+    if 'intervention' in data and _string(data, 'intervention').strip().lower() not in ('delusional', 'mode'):
+        raise ValueError('A/B intervention must be Delusional')
+    if 'arm' in data and data['arm'] != ('treatment' if on else 'control'):
+        raise ValueError('arm does not match the declared Delusional setting')
+    for key in ('host', 'effort', 'runtime'):
+        if key in data:
+            _string(data, key)
+    # Leave headroom for pair differences and even-sized medians.
+    if any(abs(value) > sys.float_info.max / 4 for value in metrics.values()):
+        raise ValueError('metric out of comparison range')
+    row['metrics'] = metrics
+    settings = _settings(data, ids)
+    settings['runtime'] = data.get('runtime')
+    return ident, on, row, settings
+
+
+def _arm_summary(rows, eligible, valid, metric_keys):
+    full_pass = sum(row['accepted'] for row in eligible)
     return {
-        'trials': trials,
-        'full_pass': full_pass,
-        'pass_rate': round(full_pass / trials, 4),
-        'mean_passed': round(sum(row['passed'] for row, _ in entries) / trials, 4),
-        'mean_failed': round(sum(row['failed'] for row, _ in entries) / trials, 4),
-        'mean_skipped': round(sum(row['skipped'] for row, _ in entries) / trials, 4),
-        'mean_elapsed_seconds': round(sum(row['elapsed_seconds'] for row, _ in entries) / trials, 3),
-        'metrics': {key: round(float(statistics.median(m[key] for _, m in entries)), 4) for key in metric_keys},
-        'reports': [row['name'] for row, _ in entries],
+        'trials': len(rows), 'eligible': len(eligible), 'full_pass': full_pass,
+        'pass_rate': round(full_pass / len(eligible), 4) if eligible else None,
+        'mean_passed': round(statistics.mean(row['passed'] for row in rows), 4),
+        'mean_failed': round(statistics.mean(row['failed'] for row in rows), 4),
+        'mean_skipped': round(statistics.mean(row['skipped'] for row in rows), 4),
+        'mean_elapsed_seconds': round(statistics.mean(row['elapsed_seconds'] for row in valid), 3) if valid else None,
+        'metrics': {key: statistics.median(row['metrics'][key] for row in valid) for key in metric_keys},
+        'reports': [row['name'] for row in rows],
     }
 
 
 def compare_ab_data(reports):
-    """Compare paired Delusional OFF (control) vs ON (treatment) reports on the same task, baseline, model and checks."""
+    """Compare one task with a declared OFF and ON observation per repetition."""
     if not 2 <= len(reports) <= 40:
         raise ValueError('supply 2–40 local JSON report files for A/B comparison')
-    arms = {False: [], True: []}
-    names = set()
-    reference = None
-    primary_ref = None
+    # Historical reports cannot establish which observations belong together.
+    # Offline consumers can display them, but must never infer a winner.
+    if all('pair_id' not in data for _, data in reports):
+        for _, data in reports:
+            _validate_detail(data, trial=True)
+        return dict(comparable=False, mode='delusional_ab', verdict='inconclusive', pairs=[],
+                    limitations=['Each OFF and ON repetition requires a matching pair_id.'])
+    pairs, names, reference = {}, set(), None
     for path, data in reports:
         try:
-            condition, row, metrics, primary = _validate_detail(data)
-            task, baseline, delusional, ids = condition
-            key = (task, baseline, row['model'], ids)
+            ident, on, row, settings = _ab_entry(data)
             if reference is None:
-                reference = key
-                primary_ref = primary
-            else:
-                if (task, baseline, ids) != (reference[0], reference[1], reference[3]):
-                    raise ValueError('A/B reports must share task, baseline and check IDs')
-                if row['model'] != reference[2]:
-                    raise ValueError('A/B comparison requires the same model across control and treatment')
-                if primary != primary_ref:
-                    raise ValueError('A/B reports must declare the same primary_metric')
-            if row['name'] in names:
-                raise ValueError('duplicate report name')
-        except (ValueError, OSError) as exc:
+                reference = settings
+            elif reference != settings:
+                raise ValueError('A/B reports must share task, baseline, model, checks, primary_metric and settings')
+            pair = pairs.setdefault(ident, {})
+            if row['name'] in names or on in pair:
+                raise ValueError('duplicate report name or pair arm')
+            names.add(row['name'])
+            pair[on] = row
+        except ValueError as exc:
             raise ValueError(f'{ascii(path)}: {exc}') from exc
-        names.add(row['name'])
-        arms[delusional].append((row, metrics))
-    if not arms[False] or not arms[True]:
-        raise ValueError('A/B comparison requires at least one delusional=false (control) and one delusional=true (treatment) report')
-    common_metrics = sorted(set.intersection(*(set(m) for entries in arms.values() for _, m in entries)))
-    control = _arm_summary(arms[False], common_metrics)
-    treatment = _arm_summary(arms[True], common_metrics)
+
+    outcomes, eligible, valid = [], [], []
+    for ident, pair in sorted(pairs.items()):
+        if len(pair) != 2:
+            raise ValueError(f'missing OFF or ON report for pair {ascii(ident)}')
+        c, t = pair[False], pair[True]
+        outcome = 'unknown'
+        if not (c['skipped'] or t['skipped']):
+            eligible.append(pair)
+            outcome = 'tie' if c['accepted'] == t['accepted'] else 'win' if t['accepted'] else 'loss'
+            if c['accepted'] and t['accepted']:
+                valid.append(pair)
+        outcomes.append(dict(pair_id=ident, control=c['name'], treatment=t['name'], outcome=outcome))
+
+    results = [o['outcome'] for o in outcomes]
+    wins, losses, unknown = (results.count(k) for k in ('win', 'loss', 'unknown'))
+    common = sorted(set.intersection(*(set(r['metrics']) for p in valid for r in p.values()))) if valid else []
+    control, treatment = [
+        _arm_summary([p[on] for p in pairs.values()], [p[on] for p in eligible], [p[on] for p in valid], common)
+        for on in (False, True)]
     deltas = {}
-    for key in common_metrics:
-        c_val = control['metrics'][key]
-        t_val = treatment['metrics'][key]
-        deltas[key] = {
-            'control_median': c_val,
-            'treatment_median': t_val,
-            'delta': round(t_val - c_val, 4),
-            'ratio': round(t_val / c_val, 4) if c_val else None,
-        }
-    if treatment['pass_rate'] != control['pass_rate']:
-        verdict = 'treatment_better' if treatment['pass_rate'] > control['pass_rate'] else 'control_better'
-    elif treatment['mean_failed'] != control['mean_failed']:
-        verdict = 'treatment_better' if treatment['mean_failed'] < control['mean_failed'] else 'control_better'
-    elif treatment['full_pass'] == 0 and control['full_pass'] == 0:
-        verdict = 'inconclusive'
-    elif primary_ref is not None:
-        c_val = control['metrics'][primary_ref['name']]
-        t_val = treatment['metrics'][primary_ref['name']]
-        if t_val == c_val:
+    for key in common:
+        c, t = control['metrics'][key], treatment['metrics'][key]
+        ratio = round(t / c, 4) if c else None
+        if ratio is not None and not math.isfinite(ratio):
+            raise ValueError('metric ratio out of comparison range')
+        deltas[key] = dict(control_median=c, treatment_median=t, delta=round(t - c, 4), ratio=ratio,
+                           paired_delta=statistics.median(p[True]['metrics'][key] - p[False]['metrics'][key]
+                                                          for p in valid))
+
+    primary = reference.get('primary_metric')
+    verdict = 'inconclusive'
+    if not unknown:
+        if wins != losses:
+            verdict = 'treatment_better' if wins > losses else 'control_better'
+        elif valid:
             verdict = 'tie'
-        elif primary_ref['direction'] == 'higher':
-            verdict = 'treatment_better' if t_val > c_val else 'control_better'
-        else:
-            verdict = 'treatment_better' if t_val < c_val else 'control_better'
-    else:
-        verdict = 'tie'
-    limits = ['Reports declare outcomes. The comparison does not independently verify execution.',
-              'Elapsed time alone never decides a winner.']
-    if min(control['trials'], treatment['trials']) < 3:
-        limits.append('Small sample size (<3 trials per arm); repeat runs before generalizing.')
+            if primary and primary['name'].strip().lower() != 'elapsed_seconds':
+                delta = deltas[primary['name']]['paired_delta']
+                if delta:
+                    better = (delta > 0) == (primary['direction'] == 'higher')
+                    verdict = 'treatment_better' if better else 'control_better'
+    limits = ['Reports declare settings and outcomes. Execution and mode delivery are not independently verified.',
+              'Skipped pairs are unknown. Only pairs passing every requirement contribute optimization metrics.',
+              'A primary metric uses the median paired difference. Elapsed time alone never decides a winner.']
+    if len(eligible) < 3:
+        limits.append('Small sample size (<3 complete pairs). Repeat before generalizing.')
     return {
         'comparable': True, 'mode': 'delusional_ab',
-        'task': reference[0], 'baseline': reference[1], 'model': reference[2],
-        'primary_metric': primary_ref,
+        'task': reference['task'], 'baseline': reference['baseline'], 'model': reference['model'],
+        'primary_metric': primary, 'pairs': outcomes, 'wins': wins, 'ties': results.count('tie'),
+        'losses': losses, 'unknown': unknown, 'metric_pairs': len(valid),
         'control': control, 'treatment': treatment,
         'metric_deltas': deltas, 'verdict': verdict, 'limitations': limits,
     }
@@ -238,7 +294,10 @@ def compare_ab(files):
             reports.append((path, local.read_object(path, MAX_BYTES)))
         except (ValueError, OSError) as exc:
             raise ValueError(f'{ascii(path)}: {exc}') from exc
-    return compare_ab_data(reports)
+    result = compare_ab_data(reports)
+    if not result['comparable']:
+        raise ValueError(result['limitations'][0])
+    return result
 
 
 def main(argv):
@@ -247,8 +306,9 @@ def main(argv):
     command = commands.add_parser('compare', help='rank 2–20 local JSON reports (or --ab for Delusional OFF vs ON)')
     command.add_argument('files', nargs='+', metavar='FILE')
     mode = command.add_mutually_exclusive_group()
-    mode.add_argument('--ab', action='store_true', help='compare Delusional OFF vs ON')
-    mode.add_argument('--paired', action='store_true', help='compare matched first handoffs for one intervention')
+    mode.add_argument('--ab', action='store_true', help='compare 2–40 Delusional reports, one OFF and one ON per pair_id')
+    mode.add_argument('--paired', action='store_true',
+                      help='compare matched first handoffs for rsi, orchestration or delusional (OFF to ON)')
     command.add_argument('--json', action='store_true')
     args = parser.parse_args(argv)
     try:
@@ -273,8 +333,11 @@ def main(argv):
     elif args.ab:
         c, t = result['control'], result['treatment']
         print(f"A/B Delusional · task={ascii(result['task'])} · model={ascii(result['model'])}")
-        print(f"  control   (off): trials={c['trials']} pass_rate={c['pass_rate']:.0%} mean_failed={c['mean_failed']} metrics={c['metrics']}")
-        print(f"  treatment (on) : trials={t['trials']} pass_rate={t['pass_rate']:.0%} mean_failed={t['mean_failed']} metrics={t['metrics']}")
+        print(f"{result['wins']} wins · {result['ties']} ties · {result['losses']} losses · "
+              f"{result['unknown']} unknown · {result['metric_pairs']} metric pairs")
+        for arm, row in (('control (off)', c), ('treatment (on)', t)):
+            rate = f"{row['pass_rate']:.0%}" if row['eligible'] else 'unknown'
+            print(f"  {arm}: trials={row['trials']} pass_rate={rate} metrics={ascii(row['metrics'])}")
         print('Verdict: ' + result['verdict'])
         print('\n'.join(result['limitations']))
     else:

@@ -5,13 +5,13 @@ import json
 import os
 import re
 import shlex
-import time
 
 from honey import paths
 from honey.hashing import sha256
 from honey.rsi import store, text
 
-TASK_ACTIONS = ('status', 'set', 'verify', 'run', 'checkpoint', 'checkpoints', 'resume', 'handoff')
+REQUEST_LIMIT = 1500
+TASK_ACTIONS = ('status', 'set', 'amend', 'verify', 'run', 'checkpoint', 'checkpoints', 'resume', 'handoff')
 CHECKS = {'code': ['verification'], 'generic': ['verification'],
           'uninstall': ['application', 'helpers', 'startup', 'preserved-data'],
           'startup': ['startup']}
@@ -35,6 +35,8 @@ QUESTION = re.compile(r'^\s*(?:what|why|how|which|when|where|who|tell me|explain
                       r'(?:can|could|would|will) you (?:tell|show|explain))\b|\?', re.I)
 PROPOSED_ACTION = re.compile(r'^\s*(?:can|could|would|will)\s+you\s+(?:please\s+)?(?:' + _VERBS + r')\b', re.I)
 YES = re.compile(r'^\s*(?:yes|yep|yup|sure|okay|ok)(?:,? please)?[.!\s]*$', re.I)
+CONFIRM = re.compile(r"^\s*(?:yes[, ]+\s*)?(?:please\s+)?(?:go ahead|go for it|do it|let['’]s do it)[.!\s]*$", re.I)
+ADDITION = re.compile(r'^\s*(?:please\s+)?(?:also|additionally|in addition)\b[\s,:]*', re.I)
 NAME = re.compile(r'^[a-z][a-z0-9-]{0,39}$')
 
 
@@ -77,19 +79,77 @@ def constraints(values):
 
 
 def create(state, request, mode, operation, cwd, targets=(), checks=None, approved=(), read_only=False,
-           task_constraints=()):
-    task = {'id': 't' + str(state.get('turn', 0)) + '-' + str(time.time_ns()),
-            'mode': mode, 'read_only': read_only, 'operation': operation, 'request': text.redact(request, 300),
+           task_constraints=(), contract=None):
+    task = {'id': text.short_id('t' + str(state.get('turn', 0))),
+            'mode': mode, 'read_only': read_only, 'operation': operation, 'request': text.redact(request, REQUEST_LIMIT),
             'cwd': os.path.abspath(cwd), 'targets': list(targets)[:20],
             'approved_actions': list(approved)[:10], 'constraints': constraints(task_constraints),
             'checks': list(checks if checks is not None else CHECKS[operation])[:12] if mode == 'execute' else [],
             'mutation': 0, 'evidence': {}, 'calls': [], 'seen_calls': [], 'check_outcomes': {}}
+    if contract is not None:
+        for field in ('requirements', 'scope_revision', 'scope_incomplete'):
+            if field in contract:
+                task[field] = contract[field]
+    elif mode == 'execute' and task['request'].strip():
+        task['scope_revision'] = 1
+        task['requirements'] = []
+        _include(task, task['request'], operation, initial=True)
+    if len(request or '') > REQUEST_LIMIT:
+        task['scope_incomplete'] = True
     state['task'] = task
     return task
 
 
+def _include(task, request, operation, *, initial=False):
+    # Use the same list parser as the CLI. Each extra requirement has its own
+    # named check, so a generic successful command can never satisfy everything.
+    from honey import runbook
+    titles = runbook.asks(request)
+    if '\n' in request:
+        from honey import recall
+        marked = re.findall(r'^[ \t]*(?:\d{1,2}[.)]|[-*•])[ \t]+\S', recall.action_text(request), re.M)
+        if len(marked) > 9 or titles and len(titles) != len(marked):
+            task['scope_incomplete'] = True
+    rows = task['requirements']
+    for title in titles or [request]:
+        ident = 'ask-' + str(len(rows) + 1)
+        if initial and not rows:
+            checks = list(task['checks'])
+        else:
+            checks = CHECKS[operation] if operation in ('uninstall', 'startup') else [ident]
+            if len(task['checks']) + len(checks) > 12 or set(checks).intersection(task['checks']):
+                task['scope_incomplete'] = True
+                return
+            task['checks'].extend(checks)
+        rows.append(dict(id=ident, title=title, checks=checks, operation=operation, revision=1))
+
+
+def _append(task, request, operation):
+    if not task.get('requirements'):
+        task['requirements'] = []
+        _include(task, task.get('request') or 'Previous task', task['operation'], initial=True)
+    task['scope_revision'] = task.get('scope_revision', 1) + 1
+    full = task['request'] + '\n' + request
+    task['request'] = text.redact(full, REQUEST_LIMIT)
+    if len(full) > REQUEST_LIMIT:
+        task['scope_incomplete'] = True
+    else:
+        _include(task, text.redact(request, REQUEST_LIMIT), operation)
+    # Prior checks are still scoped to their original requirements. Freshness
+    # (including filesystem snapshots) is resolved lazily by missing().
+    task['evidence'] = {k: v for k, v in task.get('evidence', {}).items()
+                        if isinstance(v, dict) and v.get('success') is True and k in task['checks']}
+    if operation in ('uninstall', 'startup'):
+        task['operation'] = operation
+    task['calls'] = []
+    task['approved_actions'] = []
+    task.pop('latest_attempts', None)
+
+
 def imperative(prompt):
-    return bool(DIRECT_ACTION.match(prompt)) or any(IMPERATIVE.match(part) for part in re.split(r'[.?!\n;]+', prompt))
+    return bool(DIRECT_ACTION.match(prompt)) or any(
+        IMPERATIVE.match(re.sub(r'^\s*(?:\d{1,2}\)|[-*•])\s+', '', part))
+        for part in re.split(r'[.?!\n;]+', prompt))
 
 
 def advance(ctx, prompt):
@@ -105,26 +165,30 @@ def advance(ctx, prompt):
     if old and not prompt.strip():
         return
     explicit = not prompt.strip() or bool(INSPECT.search(prompt))
-    action = imperative(prompt)
-    question = not action and bool(intent.TIMING.fullmatch(prompt) or intent.status_check(prompt)
+    status = intent.status_check(prompt)
+    action = imperative(ADDITION.sub('', prompt)) and not status
+    question = not action and bool(intent.TIMING.fullmatch(prompt) or status
                                    or QUESTION.search(prompt) or intent.question_only(prompt))
     resume = bool(intent.CONTINUE.fullmatch(prompt))
     yes = bool(YES.fullmatch(prompt))
     continuation = resume or yes or bool(set(signals.classify(prompt)) & {'continue', 'accept'})
     # "Continue" preserves mode. A bare "yes" confirms only a proposed action, never an advice request.
     confirm = (old and old['mode'] == 'inspect' and not old.get('read_only', True)
-               and yes and isinstance(old.get('request'), str) and PROPOSED_ACTION.match(old['request']))
+               and (yes or CONFIRM.fullmatch(prompt)) and isinstance(old.get('request'), str)
+               and PROPOSED_ACTION.match(old['request']) and not intent.status_check(old['request']))
     if confirm:
-        create(ctx.state, old['request'], 'execute', old['operation'], old['cwd'], old['targets'],
+        confirmed = create(ctx.state, old['request'], 'execute', old['operation'], old['cwd'], old['targets'],
                task_constraints=old.get('constraints', []))
+        if old.get('scope_incomplete'):
+            confirmed['scope_incomplete'] = True
         ctx.dirty = True
         return
     has_action = action or bool(ACTION.search(prompt))
     held = bool(old) and old['mode'] == 'inspect' and old.get('read_only', True) and not has_action
-    side_question = question and not PROPOSED_ACTION.match(prompt)
-    restriction = not action and bool(recall.RESTRICTION.match(prompt))
+    side_question = status or question and not PROPOSED_ACTION.match(prompt)
+    restriction = not action and bool(recall.RESTRICTION.match(prompt) or recall.directives(prompt))
     if old and not explicit and (side_question or held or restriction or
-                                 (continuation or FOLLOWUP.match(prompt)) and not (old['mode'] == 'inspect' and has_action)):
+                                 (continuation or FOLLOWUP.match(prompt)) and not action and not (old['mode'] == 'inspect' and has_action)):
         for approval in list(old['approved_actions']):
             if re.search(r"\b(?:no|not|never|don't|without)\s+(?:\w+\s+){0,2}" + re.escape(approval) + r'\b', prompt, re.I):
                 old['approved_actions'].remove(approval)
@@ -135,6 +199,11 @@ def advance(ctx, prompt):
                  else 'startup' if re.search(r'\b(startup|login items?)\b', prompt, re.I)
                  else 'code' if re.search(r'\b(fix|implement|code|parser|function|bug|refactor|build)\b', prompt, re.I)
                  else 'generic')
+    if (old and old['mode'] == mode == 'execute' and action and ADDITION.match(prompt)
+            and old.get('cwd') == (ctx.payload.get('cwd') or os.getcwd())):
+        _append(old, request, operation)
+        ctx.dirty = True
+        return
     # Descriptive only. Neither native permissions nor the safety guard consults this as approval.
     approved = [a for a in ('commit', 'push', 'merge', 'deploy', 'remove', 'disable')
                 if mode == 'execute' and re.search(r'\b' + a + r'\b', prompt, re.I)
@@ -205,7 +274,7 @@ def _single_command_kind(words, _depth=0):
         if len(args) > 1 and args[0] == 'run':
             if args[1] in ('status', 'next', 'lessons', 'handoff', 'check'):
                 return 'read'  # an explicit integration check records its own evidence
-            if args[1] in ('start', 'claim', 'dispatch', 'renew', 'fail', 'retry', 'pause', 'resume',
+            if args[1] in ('start', 'amend', 'reconcile', 'claim', 'dispatch', 'renew', 'fail', 'retry', 'pause', 'resume',
                            'cancel', 'deliver', 'finish', 'feedback', 'forget'):
                 return 'state'  # changes coordination or delivery state, never the source tree
     # A redirected project/test path needs an explicitly mapped check, not automatic credit.
@@ -444,6 +513,7 @@ def start_tool(ctx, event):
         if call_id in starts or call_id in task['seen_calls']:
             return
         starts[call_id] = {'task': task['id'], 'mutation': task['mutation'],
+                           'turn': ctx.state.get('turn', 0), 'task_revision': task.get('scope_revision'),
                            'fingerprint': fingerprint, 'local': local}
         if len(starts) > 80:
             ctx.state['tool_start_overflow'] = True
@@ -497,7 +567,9 @@ def record_tool(ctx, event):
         _invalidate(ctx, task, preserve_runner=event.get('kind') == 'opaque' and not event.get('failed'))
         if event.get('path'):
             target = _absolute(event['path'], task['cwd'])
-            task['targets'] = list(dict.fromkeys(task['targets'] + [target]))[-20:]
+            if target not in task['targets'] and len(task['targets']) < 20:
+                task['targets'].append(target)
+                task.setdefault('observed_targets', []).append(target)
     ctx.state.get('tool_starts', {}).pop(call_id, None)
     fresh = (start['mutation'] == before_mutation if start is not None
              else not ctx.state.get('tool_start_overflow'))
@@ -506,6 +578,19 @@ def record_tool(ctx, event):
             and cwd == task['cwd'] and fresh and not (check and ownership_lost(ctx.state)))
     item = {'id': call_id, 'mutation': task['mutation'], 'success': bool(good),
             'command': text.redact(cmd, 160), 'fingerprint': fingerprint, 'cwd': cwd}
+    if good and check:
+        from honey import check_quality
+        try:
+            argv = shlex.split(cmd)
+        except ValueError:
+            argv = []
+        if check_argv(argv):
+            output = next((ctx.payload[k] for k in ('tool_response', 'tool_result', 'result') if k in ctx.payload), '')
+            if isinstance(output, dict):
+                output = '\n'.join(v for k, v in output.items() if k in ('stdout', 'stderr', 'output') and isinstance(v, str))
+            lines = output[-20000:].splitlines() if isinstance(output, str) else ()
+            item.update(check_quality.observe(check_quality.kind(argv, cwd), 0, lines))
+            good = item['success'] = check_quality.reusable(dict(item, exit_code=0))
     if call_id:
         task['calls'] = (task['calls'] + [item])[-40:]
     if check:
@@ -580,9 +665,38 @@ def missing(state):
     pending = [name for name in checks if not _fresh(task, evidence.get(name), outcomes)]
     if any(status != 'passed' for status in outcomes.values()):
         pending.append('failed-or-incomplete-check')
+    if task.get('scope_incomplete'):
+        pending.append('scope-incomplete')
     if task.get('check_overflow'):
         pending.append('check-history-overflow (start an explicit bounded task)')
     return pending
+
+
+def declared_targets(task):
+    # Observed edits are inputs to freshness, not changes to the user's request.
+    return [p for p in task.get('targets', []) if p not in task.get('observed_targets', [])]
+
+
+def _amend(state, a):
+    from honey import scope
+    task = state.get('task')
+    contract = scope.from_task(task)
+    if (ownership_lost(state) or not contract.get('requirements') or contract.get('scope_incomplete')
+            or task.get('id') != a.task_id or contract['scope_revision'] != a.revision):
+        raise ValueError('a current execution task with matching --task-id and --revision is required')
+    row = next((r for r in contract['requirements'] if r['id'] == a.requirement), None)
+    if (not row or row['operation'] not in ('code', 'generic') or not a.request
+            or not a.request.strip() or len(a.request) > 300 or '\n' in a.request):
+        raise ValueError('choose an existing software --requirement and a one-line --request up to 300 characters')
+    row.update(title=text.redact(a.request.strip(), 300), revision=row['revision'] + 1)
+    request = '\n'.join(r['title'] for r in contract['requirements'])
+    if len(request) > REQUEST_LIMIT:
+        raise ValueError('amended request exceeds the task limit')
+    task.update(request=request, requirements=contract['requirements'], scope_revision=a.revision + 1,
+                calls=[], approved_actions=[])
+    task.pop('latest_attempts', None)
+    for name in row['checks']:
+        task['evidence'].pop(name, None)
 
 
 def main(argv):
@@ -592,6 +706,9 @@ def main(argv):
     p.add_argument('action', choices=TASK_ACTIONS)
     local.session_args(p)
     p.add_argument('--name', help='immutable checkpoint name')
+    p.add_argument('--task-id', help='task amend: the expected task ID')
+    p.add_argument('--requirement', help='task amend: the existing ask ID')
+    p.add_argument('--revision', type=int, help='task amend: the expected scope_revision')
     p.add_argument('--mode', choices=['inspect', 'execute'])
     p.add_argument('--cwd', help='bind a task contract to its actual workspace')
     p.add_argument('--request', help='task set: a nonempty summary of at most 300 characters')
@@ -612,7 +729,13 @@ def main(argv):
         file = local.session_file(a.agent, sid) if sid or a.action != 'checkpoints' else None
         if a.name is not None and a.action not in ('checkpoint', 'resume'):
             p.error('--name applies to checkpoint or resume')
-        if (a.constraint or a.clear_constraints or a.request is not None) and a.action != 'set':
+        if a.action == 'amend':
+            if (a.mode or a.cwd or a.target or a.check or a.constraint or a.clear_constraints or a.tool_call
+                    or a.absent or a.present or '--operation' in argv[:separator]):
+                p.error('amend changes only one requirement title')
+        elif a.requirement is not None or a.revision is not None or a.task_id is not None:
+            p.error('--requirement and --revision apply to task amend')
+        if (a.constraint or a.clear_constraints or a.request is not None) and a.action not in ('set', 'amend'):
             p.error('--constraint, --clear-constraints and --request apply to task set')
         if command and a.action != 'run':
             p.error('commands are accepted only by task run')
@@ -651,12 +774,14 @@ def _operate(a, file, command):
             if len(a.check) != 1:
                 raise ValueError('Choose exactly one required check')
             return verification.run(file, a.check[0], command)
-        if a.action == 'set':
+        if a.action == 'amend':
+            _amend(state, a)
+        elif a.action == 'set':
             if not a.mode:
                 raise ValueError('--mode is required')
             if len(a.check) > 12 or len(a.target) > 20:
                 raise ValueError('a bounded task allows at most 12 required checks and 20 targets')
-            if any(not NAME.fullmatch(c) for c in a.check):
+            if len(set(a.check)) != len(a.check) or any(not NAME.fullmatch(c) for c in a.check):
                 raise ValueError('check names must be short lowercase identifiers')
             cwd = os.path.abspath(os.path.expanduser(a.cwd)) if a.cwd else (task or {}).get('cwd') or os.getcwd()
             if not os.path.isdir(cwd):
@@ -669,11 +794,20 @@ def _operate(a, file, command):
             carried = (task or {}).get('constraints', []) if same_workspace and not a.clear_constraints else []
             request = a.request if a.request is not None else (task or {}).get('request', '')
             approved = (task or {}).get('approved_actions', []) if same_workspace and a.request is None else ()
+            contract, checks = None, a.check
+            if same_workspace and a.request is None and a.mode == 'execute' and task.get('requirements'):
+                from honey import scope
+                contract = scope.from_task(task)
+                if checks:
+                    contract['requirements'][0]['checks'] = checks
+                    contract['checks'] = [c for row in contract['requirements'] for c in row['checks']]
+                    contract = scope.validate(contract)
+                checks = contract['checks']
             task = create(state, request, a.mode, a.operation, cwd,
-                          [_absolute(t, cwd) for t in a.target], a.check or None,
+                          [_absolute(t, cwd) for t in a.target], checks or None,
                           approved,
                           read_only=a.mode == 'inspect' and (task or {}).get('read_only', False),
-                          task_constraints=a.constraint or carried)
+                          task_constraints=a.constraint or carried, contract=contract)
         elif a.action == 'verify':
             if not task or task.get('mode') != 'execute' or len(a.check) != 1 or a.check[0] not in task['checks']:
                 raise ValueError('choose one required check from an execution task')

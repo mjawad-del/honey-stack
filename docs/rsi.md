@@ -52,6 +52,10 @@ The before command must exit 1. The same command must exit 0 after the source ch
 
 The coach distinguishes explicit actions, informational questions and prohibitions. A matching topic alone cannot establish a missed skill invocation. A known invocation of a different skill cannot satisfy the requested one. Incomplete tool coverage leaves the decision uncertain. Existing skills are considered before drafting a new one or publishing a suggestion. A covered decision remains terminal until its evidence or the skill set changes. Scorecards separate skill content revisions and keep earlier examples for regression testing.
 
+Feedback follows the preceding observed answer, including its mode and task revision. A missing answer link stays unattributed. Coverage reports distinguish undelivered guidance, unsupported or incomplete tool observations, failed calls and missing verification. Historical gaps are never backfilled as training labels.
+
+A holdout receives no learned guidance. Opposing preferences require separate evidence. Project identity includes the forge and namespace. Recovery advice expires independently of ordinary successful checks and is withdrawn when its source is reverted. New-skill issues need a current routing gap, qualifying user requests in two sessions and a source-controlled synthetic example covering expected behavior and the nearest skill. Other proposals stay local. Eligibility is checked again before publication.
+
 Reports separate exposure, holdout, user decisions, automatic decisions and unknown outcomes. The event index skips unchanged histories, and publication checks the current settings and decisions after remote work. Eligible providers retain independent failure limits under the shared spending policy. Costs distinguish measured amounts, estimates and unknown attempts. [Local run procedures](orchestration.md) use their own bounded workspace history and never execute a stored suggestion.
 
 ## Configuration and autonomy

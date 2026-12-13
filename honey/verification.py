@@ -5,9 +5,11 @@ import hashlib
 import os
 import shlex
 import subprocess
+import sys
+import tempfile
 import time
 
-from honey import filelock
+from honey import check_quality, filelock
 from honey.rsi import store, text
 
 
@@ -35,7 +37,8 @@ def _status_paths(status: bytes) -> list:
 def snapshot(cwd):
     """Digest of the Git working tree that contains cwd (worktrees and subfolders included).
 
-    HEAD, the index (blob ids) and `git status` pin every clean file; only files git reports as changed or
+    HEAD, the index and Git status pin clean file contents. Git can ignore chmod, so include the
+    effective type and permissions even on clean files. Only files Git reports as changed or
     untracked are hashed here. git's stat cache includes ctime, which writes always move, so it is the
     same check `git status` makes. Read-only: --no-optional-locks keeps git from refreshing .git/index.
     Windows ctime is creation time (writes don't move it), so there every tracked and untracked file is hashed.
@@ -46,12 +49,21 @@ def snapshot(cwd):
         return subprocess.run(['git', '--no-optional-locks', '-C', where, *args], capture_output=True, check=True).stdout
     root = os.path.realpath(os.fsdecode(git(cwd, 'rev-parse', '--show-toplevel')).strip())
     status = git(root, 'status', '--porcelain=v2', '-z', '--untracked-files=all', '--ignore-submodules=none')
-    digest = hashlib.sha256(git(root, 'rev-parse', 'HEAD') + git(root, 'ls-files', '--stage', '-z') + status)
+    index = git(root, 'ls-files', '--stage', '-z')
+    digest = hashlib.sha256(git(root, 'rev-parse', 'HEAD') + index + status)
     total = 0
     if os.name == 'nt':
         names = set(git(root, 'ls-files', '--cached', '--others', '--exclude-standard', '-z').split(b'\0')) - {b''}
     else:
         names = set(_status_paths(status))
+        for entry in index.split(b'\0'):
+            name = entry.partition(b'\t')[2]
+            if name and name not in names:
+                try:
+                    mode = os.lstat(os.path.join(root, os.fsdecode(name))).st_mode
+                except FileNotFoundError:
+                    mode = 0  # e.g. sparse checkout
+                digest.update(mode.to_bytes(4, 'big'))
     for name in sorted(names):
         path = os.path.join(root, os.fsdecode(name))
         digest.update(name + b'\0')
@@ -77,7 +89,7 @@ def snapshot(cwd):
 
 
 def valid(task, proof):
-    if (proof.get('source') != 'runner' or not proof.get('success')
+    if (proof.get('source') != 'runner' or proof.get('success') is not True or not check_quality.reusable(proof)
             or type(proof.get('mutation')) is not int or type(task.get('source_mutation', 0)) is not int
             or proof['mutation'] < task.get('source_mutation', 0)):
         return False
@@ -85,6 +97,65 @@ def valid(task, proof):
         return proof.get('snapshot') == snapshot(task['cwd'])
     except (OSError, ValueError, subprocess.SubprocessError):
         return False
+
+
+def _wait(argv, cwd, log, deadline, lease):
+    def remaining():
+        seconds = lease() if lease else float('inf')
+        left = min(seconds, deadline - time.monotonic())
+        if left <= 0:
+            raise subprocess.TimeoutExpired(argv, 900)
+        return min(1, left) if lease else left
+
+    remaining()
+    with subprocess.Popen(argv, cwd=cwd, stdin=subprocess.DEVNULL if lease else None,
+                          stdout=log, stderr=subprocess.STDOUT) as child:
+        try:
+            while True:
+                timeout = remaining()
+                try:
+                    return child.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    continue  # Reread this assignment, including any renewal, before waiting again.
+        finally:
+            if child.poll() is None:
+                child.kill()
+
+
+def unavailable(code=1):
+    return dict(exit_code=code, output_sha='', **check_quality.observe('command', code, ()))
+
+
+def observe(argv, cwd, *, deadline, lease=None):
+    """Observe one invocation. Keep only a hash and summary in proof, even for huge logs."""
+    kind = check_quality.kind(argv, cwd)
+    with tempfile.TemporaryFile() as log:
+        try:
+            code = _wait(argv, cwd, log, deadline, lease)
+        except subprocess.TimeoutExpired:
+            return unavailable(124), 'Check timed out', '', False
+        except OSError:
+            return unavailable(127), 'Check could not be started', '', False
+        log.seek(0)
+        digest = hashlib.sha256()
+        for block in iter(lambda: log.read(65536), b''):
+            digest.update(block)
+            if not lease:
+                if hasattr(sys.stdout, 'buffer'):
+                    sys.stdout.buffer.write(block)
+                else:
+                    sys.stdout.write(block.decode('utf-8', 'replace'))
+        size = log.tell()
+        log.seek(0)
+        lines = (line.decode('utf-8', 'replace') for line in iter(lambda: log.readline(65536), b''))
+        proof = dict(exit_code=code, output_sha=digest.hexdigest(), **check_quality.observe(kind, code, lines))
+        reason = f'Check failed (exit {code})' if code else ''
+        if proof['quality'] == 'no-tests':
+            reason = 'No tests ran. Use a test runner or an executable assertion.'
+        elif proof['quality'] == 'failed-tests':
+            reason = 'Tests reported failure despite a successful command exit'
+        log.seek(max(0, size - 20000))
+        return proof, reason, log.read(20000).decode('utf-8', 'replace'), size > 20000
 
 
 def run(file, check, argv, *, execute=None, guard=None):
@@ -111,11 +182,10 @@ def run(file, check, argv, *, execute=None, guard=None):
             tasks._outcome(task, fingerprint, 'unknown')
             store.write_json(file, state)
         started = time.monotonic()
-        try:
-            code = execute() if execute else subprocess.run(argv, cwd=task['cwd'], timeout=900).returncode
-        except (OSError, subprocess.TimeoutExpired) as exc:
-            code = 1
-            print('Verification command failed: ' + str(exc))
+        if execute:
+            observed, reason = execute()
+        else:
+            observed, reason, _, _ = observe(argv, task['cwd'], deadline=started + 900)
         with store.session_lock(file):
             state = store.read_json(file, {}) or {}
             task = state.get('task') or {}
@@ -123,11 +193,12 @@ def run(file, check, argv, *, execute=None, guard=None):
                 raise ValueError('Task changed while verification was running; result not applied')
             if task.get('latest_attempts', {}).get(fingerprint) != attempt:
                 raise ValueError('Verification was superseded by a later attempt; result not applied')
+            success = (not reason and check_quality.reusable(observed)
+                       and generation >= task.get('source_mutation', 0) and before == snapshot(task['cwd']))
             if guard:
                 guard(task)
-            success = code == 0 and generation >= task.get('source_mutation', 0) and before == snapshot(task['cwd'])
             proof = {'id': attempt, 'source': 'runner', 'snapshot': before,
-                     'success': success, 'exit_code': code, 'mutation': task['mutation'], 'fingerprint': fingerprint,
+                     'success': success, **observed, 'mutation': task['mutation'], 'fingerprint': fingerprint,
                      'command': text.redact(command, 160), 'cwd': task['cwd'],
                      'duration_ms': round((time.monotonic() - started) * 1000)}
             tasks._outcome(task, fingerprint, 'passed' if success else 'failed')
@@ -136,5 +207,7 @@ def run(file, check, argv, *, execute=None, guard=None):
                 task['evidence'][check] = proof
             store.write_json(file, state)
             if not execute:
+                if reason:
+                    print(reason)
                 print(('Verification passed: ' if success else 'Verification failed or source changed: ') + proof['id'])
             return 0 if success else 1

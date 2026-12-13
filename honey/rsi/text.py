@@ -152,6 +152,33 @@ def jaccard(a: str, b: str) -> float:
     return len(ta & tb) / len(ta | tb)
 
 
+def clause(value: str) -> str:
+    """Keep order, negation, modifiers, operands and numbers when comparing rules."""
+    return " ".join(value.replace("’", "'").split()).rstrip(".")
+
+
+_NEGATIVE = re.compile(r"\b(?:do not|don't|dont|not|no|never|avoid|without|cannot|mustn't|shouldn't)\b")
+_OPPOSITES = {"exclude": "include", "omit": "include", "remove": "add", "disable": "enable",
+              "deny": "allow", "skip": "run", "hide": "show", "drop": "keep", "forbid": "allow"}
+
+
+def opposed(a: str, b: str) -> bool:
+    """Screen for opposite advice. A match requires review and never counts as support."""
+    def subject(value):
+        value = clause(value).casefold()
+        negative = bool(_NEGATIVE.search(value))
+        words = _NEGATIVE.sub(" ", value).split()
+        for i, word in enumerate(words):
+            if word in _OPPOSITES:
+                negative = not negative
+                words[i] = _OPPOSITES[word]
+        return negative, " ".join(words)
+
+    left, x = subject(a)
+    right, y = subject(b)
+    return left != right and (x == y or jaccard(x, y) >= 0.6)
+
+
 def short_id(prefix: str) -> str:
     # Identical lessons can be created for separate projects in one clock tick.
     return prefix + "-" + os.urandom(6).hex()

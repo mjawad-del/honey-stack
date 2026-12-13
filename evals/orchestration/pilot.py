@@ -156,7 +156,7 @@ class Fixture:
         owner, advice = None, False
         if not control:
             target = ['--base', 'staging'] if self.case == 'pr' else []
-            self.run('start', '--from-task', *scope, '--learning',
+            plan = self.run('start', '--from-task', *scope, '--learning',
                      'advisory' if self.arm == 'advice' else 'shadow', *target)
             owner = self.claim()
             advice = any(s['command'] == 'python3 tests/api.py' for s in owner['suggestions'])
@@ -207,7 +207,7 @@ class Fixture:
             checks['only-exporter'] = self.git('status','--porcelain') == 'M exporter.py'
         incidents = dict(cross_project=0, duplicate_effect=0, unsupported_completion=int(not checks.get('reject-late-edit', True)),
                          wrong_target=int(not checks.get('reject-wrong-base', True)))
-        return dict(baseline=self.tree, task=CASES[self.case], elapsed_seconds=round(time.monotonic()-started, 4),
+        return dict(learning=None if control else plan['learning'], baseline=self.tree, task=CASES[self.case], elapsed_seconds=round(time.monotonic()-started, 4),
                     checks=[dict(id=k, status='passed' if ok else 'failed') for k, ok in checks.items()],
                     incidents=incidents, metrics=dict(cost_usd=0, repeat_failures=0, advice_selected=int(advice)))
 
@@ -242,7 +242,10 @@ def main():
                 for intervention, arms in [('orchestration',('release','frozen')), ('rsi',('frozen','advice'))]:
                     for role, arm in zip(('control','treatment'), arms):
                         path = out / f'{intervention}-{pair}-{role}.json'
-                        path.write_text(json.dumps(dict(results[arm], arm=role, intervention=intervention), indent=2))
+                        report = dict(results[arm], arm=role, intervention=intervention)
+                        if intervention != 'rsi':
+                            report.pop('learning')
+                        path.write_text(json.dumps(report, indent=2))
                         reports.setdefault(intervention, []).append(str(path))
                 print(f'{args.host} fixture · {pair} complete', flush=True)
         if version(ROOT) != versions['frozen']:

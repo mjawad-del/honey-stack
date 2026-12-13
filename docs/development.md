@@ -62,14 +62,22 @@ A prompt-only Codex pilot compared plain instructions, Honey's Direct bootstrap,
 Claude CLI was signed out and produced no comparable answers. This pilot checks responses to scenarios. It does not measure implementation quality, real compaction, or first-pass acceptance. Use the matched real-task procedure above for those claims.
 
 
+### Measure Delusional mode
+
+For a measured claim, run the same benchmark before and after editing in one turn. Each successful invocation should emit one JSON object, for example `{"metric":"latency","unit":"ms","value":120,"workload":"export","input_size":5000,"environment":"local-python"}`. Keep command, workload, input size, environment, metric and unit fixed. Report the actual change, for example `latency 120 ms -> 90 ms`. Failed attempts, an intervening edit after the second sample or unmatched inputs remove credit.
+
+For `experiment compare --ab`, give each repetition a distinct `pair_id` shared by exactly one OFF and one ON report. Match checks, baseline, model, tool access and other settings. Missing identities cannot establish pairs. Skipped pairs are unknown. Failures count toward correctness outcomes. Only pairs with both arms accepted contribute optimization metrics. Report fields describe the trial and cannot independently establish host delivery.
+
+Run `python3 -B evals/delusional/run_ab.py --self-test` for offline grader controls. The rollup grader validates fresh timed inputs and mutated inputs. Limiter tests must pass the correct implementation and catch both independent defect variants.
+
 ### Match orchestration and RSI trials
 
-Use `honey experiment compare --paired --json REPORT...` for 2–120 declared reports. Use a fresh pair ID per repetition. Each pair requires one control and one treatment with unique report names and identical task wording, baseline, check IDs, mode, tools and budget. Use the same host, model, effort, intervention and trial kind throughout a comparison. Pin the runtime per arm. When testing `rsi`, use the same orchestrator runtime on both sides.
+Use `honey experiment compare --paired --json REPORT...` for 2–120 declared reports. Use a fresh pair ID per repetition. Each pair requires one control and one treatment with unique report names and identical task wording, baseline, check IDs, mode, tools and budget. Use the same host, model, effort, intervention and trial kind throughout a comparison. Pin the runtime per arm. When testing `rsi`, use the same runtime and record the observed `learning` setting, `shadow` for control and `advisory` for treatment. An orchestration comparison needs two distinct pinned runtime identities.
 
 ```json
 {
   "schema_version": 1, "name": "csv-a", "pair_id": "csv-01",
-  "arm": "control", "intervention": "rsi", "kind": "host",
+  "arm": "control", "intervention": "rsi", "learning": "shadow", "kind": "host",
   "host": "codex", "model": "pinned-model", "effort": "high",
   "runtime": "runtime-and-skill-revision", "baseline": "starting-tree",
   "task": "Fix CSV export and preserve the API", "delusional": false,

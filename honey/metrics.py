@@ -8,11 +8,20 @@ from honey.hashing import sha256
 MAX_SEEN = 128
 MAX_FINGERPRINTS = 64
 FIELDS = ("tool_calls", "completed_calls", "failed_calls", "duration_samples", "duration_ms",
-          "read_calls", "check_calls", "repeated_reads", "repeated_checks")
+          "read_calls", "check_calls", "failed_checks", "unrecognized_commands", "repeated_reads", "repeated_checks")
 
 
 def _hash(value):
     return sha256(value.encode("utf-8", "replace")).hexdigest()[:24]
+
+
+def task_revision(task):
+    return task.get("scope_revision", task.get("revision"))
+
+
+def call_key(event):
+    call = event.get("call_id")
+    return _hash(str(call)) if call else None
 
 
 def _category(event):
@@ -25,6 +34,8 @@ def _category(event):
         return None
     from honey import tasks
     kind = tasks.command_kind(cmd)
+    if kind is None:
+        return "unrecognized"
     if kind in ("read", "check"):
         return kind
     return "mutation"
@@ -35,8 +46,9 @@ def record(state: dict, event: dict) -> dict:
     data = state.setdefault("metrics", {})
     task = state.get("task") or {}
     task_id = task.get("id")
-    if data.get("task_id") != task_id or "task" not in data:
-        data.update(task_id=task_id, task={}, fingerprints={})
+    revision = task_revision(task)
+    if data.get("task_id") != task_id or data.get("task_revision") != revision or "task" not in data:
+        data.update(task_id=task_id, task_revision=revision, task={}, fingerprints={})
     generation = task.get("mutation", 0)
     if data.get("mutation") != generation:
         data.update(mutation=generation, fingerprints={})
@@ -45,15 +57,17 @@ def record(state: dict, event: dict) -> dict:
     failed = event.get("failed") is True or type(code) is int and code != 0
     complete_level = 2 if completed else 1
     seen = data.setdefault("seen", {})
-    call = event.get("call_id")
-    identity = _hash(str(call)) if call else None
+    identity = call_key(event)
     previous = seen.get(identity, {}) if identity else {}
     prior = previous.get("level", 0)
     origin_task = previous.get("task", event.get('task_id', task_id))
     if prior >= complete_level:
         return {}
+    origin_revision = previous.get("revision", event.get("task_revision", revision if task_id == origin_task else None))
+    current = origin_task == task_id and origin_revision == revision
     if identity:
-        seen[identity] = {"level": complete_level, "task": origin_task}
+        seen[identity] = {"level": complete_level, "task": origin_task, "revision": origin_revision,
+                          "turn": previous.get("turn", event.get("turn", state.get("turn", 0)))}
         while len(seen) > MAX_SEEN:
             del seen[next(iter(seen))]
     delta = {"tool_calls": 1} if prior == 0 else {}
@@ -64,12 +78,16 @@ def record(state: dict, event: dict) -> dict:
         if type(duration) in (int, float) and math.isfinite(duration) and duration >= 0:
             delta.update(duration_samples=1, duration_ms=duration)
     category = _category(event)
-    if category == "mutation":
+    if category == "unrecognized" and not prior:
+        delta["unrecognized_commands"] = 1
+    if category in ("mutation", "unrecognized"):
         data["fingerprints"] = {}
     elif category in ("read", "check") and completed:
         plural = "reads" if category == "read" else "checks"
         delta[category + "_calls"] = 1
-        if origin_task == task_id:
+        if category == "check" and failed:
+            delta["failed_checks"] = 1
+        if current:
             key = _hash(str((task_id, event.get("cwd"), event.get("tool"), event.get("path"), event.get("command"))))
             fingerprints = data.setdefault("fingerprints", {}).setdefault(category, [])
             if key in fingerprints:
@@ -78,7 +96,7 @@ def record(state: dict, event: dict) -> dict:
             fingerprints.append(key)
             del fingerprints[:-MAX_FINGERPRINTS]
     buckets = [data.setdefault("session", {})]
-    if origin_task == task_id:
+    if current:
         buckets.append(data["task"])
     for bucket in buckets:
         for field, value in delta.items():
@@ -89,10 +107,12 @@ def record(state: dict, event: dict) -> dict:
 def report(state: dict) -> dict:
     """Expose counters only; omit internal hashed identifiers and fingerprints."""
     data = state.get("metrics") or {}
-    task_id = (state.get("task") or {}).get("id")
+    task = state.get("task") or {}
+    task_id = task.get("id")
+    current = task_id == data.get("task_id") and task_revision(task) == data.get("task_revision")
     result = {"task_id": task_id}
     for name in ("session", "task"):
-        bucket = {} if name == "task" and task_id != data.get("task_id") else data.get(name) or {}
+        bucket = {} if name == "task" and not current else data.get(name) or {}
         result[name] = {field: bucket.get(field, 0) for field in FIELDS}
         result[name]["unknown_results"] = bucket.get("tool_calls", 0) - bucket.get("completed_calls", 0)
     return result

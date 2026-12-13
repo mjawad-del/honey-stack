@@ -33,6 +33,9 @@ TIGHT_SCOPE = re.compile(
     r"|\b(?:don'?t|do not)\s+(?:refactor|touch|change|modify)\s+(?:anything\s+else|unrelated|other\s+files?)\b", re.I)
 VERIFY_FOLLOWUP = re.compile(
     r"\b(?:tested|verified|sure|working as intended|make sure|actually work|all stages|really (?:done|fixed))\b", re.I)
+UPDATE_ME = re.compile(
+    r"^\s*(?:(?:can|could|would|will) you )?(?:please )?update me\b"
+    r"|^\s*(?:what(?:'s| is) left|are we done)\b", re.I)
 STATUS = re.compile(
     r"^\s*(?:what(?:\s+is|'s)\s+(?:the\s+)?(?:status|progress)|any\s+(?:updates?|progress)|status\??$|how\s+is\s+it\s+going)"
     r"|\b(?:all|everything|every ?thing)\b[^.?!\n]{0,40}?\bi (?:asked|requested|wanted|said|mentioned)\b"
@@ -85,6 +88,10 @@ def status_check(prompt: str) -> bool:
     # "Implement everything I asked for" is an action even though it mentions the ask log.
     from honey import tasks
     visible = recall.action_text(prompt)
+    if UPDATE_ME.search(visible):
+        # The verb in "update me" is a question. A subsequent command still wins.
+        visible = UPDATE_ME.sub("", visible, count=1)
+        return not tasks.imperative(visible)
     return bool(STATUS.search(visible[:600])) and not tasks.imperative(visible)
 
 

@@ -7,7 +7,7 @@ import shlex
 import sys
 import time
 
-from honey import paths
+from honey import __version__, metrics, paths
 from honey.rsi import store, text
 
 WINDOW = 3  # user turns after a skill fires during which the first signal decides its outcome
@@ -29,7 +29,19 @@ def record(ctx, e: str, **fields) -> None:
         if e != "cmd":
             return
     row = {"v": 1, "ts": text.now(), "a": ctx.agent, "sid": paths.safe_id(ctx.sid), "t": ctx.state.get("turn", 0), "e": e}
-    task = (ctx.state.get("task") or {}).get("id")
+    current = ctx.state.get("task") or {}
+    task = current.get("id")
+    row["runtime"] = __version__
+    if fields.get("task", task) == task and task:
+        fields.setdefault("task_revision", metrics.task_revision(current))
+        fields.setdefault("mutation", current.get("mutation"))
+    if e in ("start", "cmd", "interrupt", "end", "stop"):
+        ctx.state.pop("rsi_answer", None)
+    if e == "stop" and fields.get("len"):
+        ctx.state["rsi_answer"] = {"turn": row["t"], "task": task, "revision": metrics.task_revision(current)}
+    if e == "tool_fail":
+        from honey import tool_events
+        fields["call"] = metrics.call_key(tool_events.normalize(ctx.payload))
     if task and "task" not in fields:
         row["task"] = task
     row.update({k: v for k, v in fields.items() if v not in (None, "", [], {})})
@@ -121,12 +133,26 @@ def user_prompt(ctx, prompt: str, sig: list, *, previous_task=...) -> None:
     if previous_task is ...:
         previous_task = request_task
     feedback = attribution(ctx, prompt, sig, task=previous_task)
-    delu = bool(ctx.state.get("delusional") or ctx.state.get("delusional_once"))
+    requested = ("auto" if ctx.state.get("delusional_auto_turn") else "once" if ctx.state.get("delusional_once")
+                 else "on" if ctx.state.get("delusional") else "off")
+    delu = ctx.state.get("delusional_turn", requested != "off")
+    answer = ctx.state.pop("rsi_answer", {})
+    if answer.get("turn") != ctx.state.get("turn", 0) - 1 or answer.get("task") != previous_task:
+        answer = {}
     record(ctx, "prompt", task=previous_task, request_task=request_task,
+           request_revision=metrics.task_revision(ctx.state.get("task") or {}),
+           reply_to=answer.get("turn"), reply_revision=answer.get("revision"),
            origin=origin, len=len(prompt or ""), sig=sig, q=q, prev=prev,
            kw=text.keywords(q or ""), xc=True if origin == "user" and text.injection_hit(prompt) else None,
-           delusional=delu, **feedback)
+           delusional=delu, requested_mode=requested, **feedback)
     attribute(ctx, sig, prompt, feedback, task=previous_task)
+
+
+def mode_delivery(ctx, delivered: str) -> None:
+    """The dispatcher emitted this guidance. This cannot establish model uptake."""
+    if delivered == "off" and ctx.state.get("delusional_suppressed") == "veto":
+        delivered = "veto"
+    record(ctx, "mode_delivery", delivered=delivered)
 
 
 def user_skill_mentions(ctx, prompt: str) -> None:
@@ -141,16 +167,24 @@ def user_skill_mentions(ctx, prompt: str) -> None:
 def tool_used(ctx, payload: dict, event=None) -> None:
     if ctx.state.get("off") or ctx.state.get("rsi_off"):
         return
-    from honey import metrics, tool_events
+    from honey import tool_events
     event = tool_events.normalize(payload) if event is None else event
     tool, cmd = event["tool"], event["command"]
     delta = metrics.record(ctx.state, event)
     if not delta:
         return
-    origin_task = event.get('task_id', (ctx.state.get('task') or {}).get('id'))
-    fields = {"tool": tool[:60], "metrics": delta, "coverage": event["supported"], 'task': origin_task}
-    loaded = (event['supported'] and event['completed'] and not event['failed']
-              and origin_task == (ctx.state.get('task') or {}).get('id'))
+    call = metrics.call_key(event)
+    origin = ctx.state["metrics"].get("seen", {}).get(call, {})
+    origin_task = origin.get("task", event.get("task_id", (ctx.state.get("task") or {}).get("id")))
+    fields = {"tool": tool[:60], "metrics": delta, "coverage": event["supported"],
+              "task": origin_task, "call": call}
+    if origin:
+        fields.update(t=origin["turn"], task_revision=origin["revision"])
+    current = ctx.state.get("task") or {}
+    loaded = (event["supported"] and event["completed"] and not event["failed"]
+              and origin_task == current.get("id")
+              and (not origin or (origin["turn"] == ctx.state.get("turn", 0)
+                                  and origin["revision"] == metrics.task_revision(current))))
     if QUARANTINE_TOOLS.match(tool):
         ctx.state["quarantined"] = True
         fields["xc"] = True
@@ -159,9 +193,6 @@ def tool_used(ctx, payload: dict, event=None) -> None:
     if isinstance(cmd, str) and cmd:
         fields["cmd"] = text.redact(cmd, 160)
         fields["command_kind"] = event["kind"]
-        if event.get("call_id"):
-            from honey.hashing import sha256
-            fields["call"] = sha256(str(event["call_id"]).encode()).hexdigest()[:24]
         if loaded and event.get('exit_code') == 0 and ctx.agent == 'codex':
             # Printed paths or failed reads do not load skill instructions.
             try:

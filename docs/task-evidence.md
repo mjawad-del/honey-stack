@@ -29,6 +29,17 @@ Automatic classification distinguishes removing an application from editing its 
 
 Known shell/read/edit payloads, including `exec_command` with `cmd`, are normalized. JavaScript wrappers remain opaque unless the host delivers supported inner events. Missing hooks and unobserved external edits limit the evidence. `doctor` reports delivery and coverage without claiming runtime enforcement.
 
+## Correct one requirement
+
+Automatic intake keeps up to 1,500 redacted characters. A simple action list of two to nine items can become separate requirements. An explicit addition such as “Also fix JSON export” preserves the original task, clears descriptive approvals and adds a new required check. A fresh request gets a new task. A status question preserves pending work. Confirming a specific proposed action carries its restrictions forward. Inspect `requirements`, `scope_revision` and `missing_checks` in the handoff. If Honey marks `scope-incomplete`, recover the full request before continuing.
+
+```sh
+honey task handoff --json
+honey task amend --task-id "$TASK_ID" --requirement ask-2 --revision 2 --request "Preserve JSON field order"
+```
+
+Use the actual task ID and revision from the handoff. Each correction increments both the task revision and that requirement's version. Other checks keep their original freshness rules. Explicit corrections are one line, up to 300 characters. When a [run](orchestration.md) is active, amend it separately with its own current run ID and revision. This separation prevents an old worker from accepting a new contract without review.
+
 ## Resume unfinished work
 
 Native lifecycle hooks use this workflow automatically by default. Explicit imperative constraints are inferred from user prompts, bounded to 12 and redacted; quoted examples and fenced code are excluded. This is a heuristic, not complete natural-language understanding. The agent can use `--constraint` or `--clear-constraints` to correct the recorded scope. Overflow is reported instead of silently dropping another requirement.

@@ -308,13 +308,13 @@ class Publication(unittest.TestCase):
         self.run_publish()
         self.assertEqual(self.issue_creates, 1)
 
-    def test_new_skill_issue_title_omits_prompt_keywords(self):
+    def test_new_skill_without_safe_reproduction_stays_local(self):
         review.add(2, 'skill_new', 'New skill for repeated ask: acme deploy payroll staging',
                    '3 asks across 2 sessions with no skill invoked.', 'Draft it with the write-skill skill.',
                    [{'q': 'deploy acme payroll to staging', 'origin': 'user', 'sid': str(i), 'quarantined': False}
                     for i in range(2)], 'cluster:acme,deploy,payroll,staging')
         self.run_publish()
-        self.assertEqual(self.issue_creates, 1)
+        self.assertEqual(self.issue_creates, 0)
         issue = json.dumps(self.issues).lower()
         for word in ('acme', 'payroll', 'staging'):
             self.assertNotIn(word, issue)

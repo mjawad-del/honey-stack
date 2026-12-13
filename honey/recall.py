@@ -21,9 +21,9 @@ DIRECTIVE = re.compile(
     r"^(?:[-*]\s*)?(?:please\s+)?(?:you\s+)?(?:always|never|from now on|going forward|every time|make sure|must(?:n't| not)?|do not|don't|dont|"
     r"only (?:use|change|touch|edit)|without (?:changing|touching|asking)|keep (?:the|it|them|using)|preserve)\b", re.I)
 GUIDE = re.compile(r"\b(?:guidelines?|requirements?|rules|instructions|spec|acceptance criteria|style guide|brand)\b", re.I)
-TASK_DIRECTIVE = re.compile(r"^(?:[-*]\s*)?(?:always|never|do not|don't|dont|keep|preserve|only|must|make sure)\b", re.I)
+TASK_DIRECTIVE = re.compile(r"^(?:[-*]\s*)?(?:always|never|do not|don['’]?t|keep|preserve|only|must|make sure)\b", re.I)
 RESTRICTION = re.compile(r"^\s*(?:(?:please|also|continue|keep going|resume|but)[,\s]+)*"
-                         r"(?P<rule>(?:do not|don't|dont|never)\s+\S.*)", re.I)
+                         r"(?P<rule>(?:do not|don['’]?t|never)\s+\S.*)", re.I)
 
 
 def prose(prompt):

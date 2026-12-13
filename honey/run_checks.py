@@ -6,10 +6,9 @@ import re
 import shlex
 import subprocess
 import sys
-import tempfile
 import time
 
-from honey import checkpoints, local, run_records, runbook, scheduler, tasks, verification
+from honey import check_quality, checkpoints, local, run_records, runbook, scheduler, tasks, verification
 from honey.hashing import sha256
 from honey.rsi import procedures, text
 
@@ -37,6 +36,7 @@ def _hash_files(cwd, names):
             raise ValueError('expected a regular file inside the workspace')
         current = sha256()
         with open(path, 'rb') as source:
+            digest.update(os.fstat(source.fileno()).st_mode.to_bytes(4, 'big'))
             for block in iter(lambda: source.read(1024 * 1024), b''):
                 total += len(block)
                 if total > verification.CONTENT_LIMIT:
@@ -85,17 +85,24 @@ def refresh(run, cwd):
             current, _ = _observed_snapshot(item, cwd, cache)
             if current and current != item['failure']['snapshot']:
                 item.pop('repeated')
+        if (item['state'] == 'stale' and scheduler.pending_refresh(item)
+                and item['refresh_inputs'][-1] is not None):
+            current, _ = _observed_snapshot(item, cwd, cache)
+            if current:
+                item['refresh_inputs'][-1] = current
         if item['state'] in ('waiting', 'blocked', 'stale'):
             continue
-        reason, error = '', ''
+        reason, error, current = '', '', None
         if set(item['needs']) - done:
             reason = 'A prerequisite needs fresh evidence'
         elif item['results']:
             current, error = _observed_snapshot(item, cwd, cache)
             if error or any(r['snapshot'] != current for r in item['results'].values()):
                 reason = error or 'Inputs changed since verification'
+            elif item['id'] != 'deliver' and not all(check_quality.reusable(r) for r in item['results'].values()):
+                reason = 'Check needs fresh evidence of what ran'
         if reason:
-            scheduler.release(item, 'blocked' if error else 'stale', reason)
+            scheduler.release(item, 'blocked' if error else 'stale', reason, refresh_input=current)
             item['results'] = {}
         elif item['state'] == 'passed':
             done.add(item['id'])
@@ -110,29 +117,19 @@ def _failure_signature(code, output):
     return sha256((str(code) + '\0' + redacted).encode()).hexdigest()
 
 
-def _execute(argv, cwd, timeout):
-    """Keep stdout available for the CLI's JSON. Persist only a digest of test output."""
-    with tempfile.TemporaryFile() as log:
-        try:
-            code = subprocess.run(argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=log, stderr=subprocess.STDOUT,
-                                  timeout=timeout).returncode
-        except subprocess.TimeoutExpired:
-            return 124, '', 'Check timed out', ''
-        except OSError:
-            return 127, '', 'Check could not be started', ''
-        log.seek(0)
-        digest = sha256()
-        for block in iter(lambda: log.read(65536), b''):
-            digest.update(block)
-        if not code:
-            return code, digest.hexdigest(), '', ''
-        size = log.tell()
-        log.seek(max(0, size - 20000))
-        tail = log.read().decode('utf-8', 'replace')
-        print(text.redact(tail, 20000)[-3000:], file=sys.stderr)
-        # Avoid combining failures with a common tail when the log is truncated.
-        signature = _failure_signature(code, tail) if size <= 20000 else digest.hexdigest()
-        return code, digest.hexdigest(), f'Check failed (exit {code})', signature
+def _same_check(item, assignment, check):
+    return (item['state'] == 'verifying' and item.get('checking') == check
+            and all(item.get(k) == assignment[k] for k in ('id', 'claim', 'owner', 'attempt', 'claimed_revision')))
+
+
+def _remaining(cwd, run_id, assignment, check):
+    latest = runbook.read(cwd)
+    if not latest or latest['run_id'] != run_id or latest['state'] != 'active':
+        raise ValueError('run is no longer active')
+    item = scheduler.owner(latest, assignment['claim'])
+    if not _same_check(item, assignment, check):
+        raise ValueError('check was superseded')
+    return item['expires'] - time.time()
 
 
 def begin(run, item, cwd, check):
@@ -149,6 +146,7 @@ def begin(run, item, cwd, check):
 
 def record(cwd, run_id, assignment, before, proof, reason):
     """Compare-and-swap the observed result. Retries only update local state, never rerun a tool."""
+    from honey import run_scope
     coverage = run_records.coverage(assignment)
     observation = dict(step=assignment['id'], owner=assignment['owner'], attempt=assignment['attempt'],
                        started_at=assignment['started_at'], claimed_revision=assignment['claimed_revision'],
@@ -159,14 +157,22 @@ def record(cwd, run_id, assignment, before, proof, reason):
             raise ValueError('run is no longer active')
         refresh(run, cwd)
         item = scheduler.step(run, assignment['id'])
-        if (item.get('claim') != assignment['claim'] or item['state'] != 'verifying'
-                or item.get('checking') != proof['check']):
+        try:
+            run_scope.require_current(run)
+        except (ValueError, OSError):
+            # Keep any remote effect for reconciliation. Never teach a superseded result.
+            if _same_check(item, assignment, proof['check']):
+                scheduler.release(item, 'stale', 'Origin task changed during verification')
+                item['results'] = {}
+        if not _same_check(item, assignment, proof['check']):
             try:
                 runbook.save(run, 'discarded', observation=observation)
             except runbook.Conflict:
                 continue
             raise ValueError('check was superseded. Its result was discarded')
         current, error = _observed_snapshot(item, cwd)
+        if item['expires'] <= time.time():
+            continue  # Snapshot I/O may outlast a lease. Reload to see a renewal or discard.
         if current != before:
             reason = error or 'Inputs changed during verification'
             proof.pop('failure_signature', None)
@@ -221,22 +227,25 @@ def _session(run, a, cwd):
         if a.session:
             raise ValueError('--session requires --task-check')
         return None
-    if scheduler.owner(run, a.claim)['id'] != 'integrate' or not run['origin']:
+    assignment = scheduler.owner(run, a.claim)
+    if assignment['id'] != 'integrate' or not run['origin']:
         raise ValueError('a task check requires an integration step from the origin task')
     a.agent = run['agent']
     sid = local.session_id(a)
     file = local.session_file(a.agent, sid)
 
-    def guard(task):
+    def guard(task, *, reserved=True):
         if (runbook.task_key(a.agent, sid, task) != run['origin'] or a.task_check not in task['checks']
-                or checkpoints._canonical(task['cwd']) != cwd):
+                or runbook.root(task['cwd']) != cwd):
             raise ValueError('origin task, constraints or required checks changed')
         latest = runbook.read(cwd)
         if not latest or latest['run_id'] != run['run_id']:
             raise ValueError('origin run changed')
-        scheduler.owner(latest, a.claim)
+        live = scheduler.owner(latest, a.claim)
+        if reserved and not _same_check(live, assignment, a.check):
+            raise ValueError('origin check changed')
 
-    guard(local.read_session(file).get('task'))
+    guard(local.read_session(file).get('task'), reserved=False)
     return file, guard
 
 
@@ -256,35 +265,85 @@ def _reserve(run, a, cwd):
     raise ValueError('workspace kept changing. Retry with a live claim')
 
 
+def _control(argv, cwd, directory):
+    """Freeze one explicitly supplied Python check, never a command from the other checkout."""
+    script = check_quality.script_path(argv)
+    directory = checkpoints._canonical(directory)
+    if (not script or argv[1] != script or not os.path.isdir(directory)
+            or os.path.commonpath([cwd, directory]) in (cwd, directory)
+            or os.path.dirname(argv[0]) and not os.path.isabs(argv[0])):
+        raise ValueError('use a separate control directory and a direct Python tests/ script')
+
+    def identity(folder):
+        scheduler.safe_paths(folder, dict(writes=[], inputs=[script], outputs=[]))
+        if not os.path.isfile(os.path.join(folder, script)):
+            raise ValueError('missing control script')
+        return _hash_files(folder, [script])
+
+    expected = identity(cwd)
+
+    def unchanged():
+        return identity(directory) == expected == identity(cwd)
+
+    if not unchanged():
+        raise ValueError('the control must use an identical script')
+
+    def rejected(deadline, lease):
+        if not unchanged():
+            return False
+        result, _, tail, _ = verification.observe(argv, directory, deadline=deadline, lease=lease)
+        # A missing dependency, timeout or arbitrary exit 1 does not demonstrate detection.
+        tail = re.sub(r'\x1b\[[0-9;]*m', '', tail.replace('\r\n', '\n'))
+        assertion = re.search(r'(?m)^AssertionError(?::.*)?$', tail)
+        return (result['exit_code'] == 1 and result['quality'] != 'no-tests'
+                and 'Traceback (most recent call last):' in tail and assertion is not None and unchanged())
+
+    return rejected
+
+
 def verify(run, a, cwd):
+    # Direct callers may supply a mixed-case Windows drive or an equivalent path.
+    # Use the same spelling for the origin guard, snapshots and command execution.
+    cwd = checkpoints._canonical(cwd)
     argv = a.argv
     command = shlex.join(argv)
     if not tasks.check_argv(argv):
         raise ValueError('provide a recognized test, lint, typecheck or diff check after --')
+    directory = getattr(a, 'control_dir', None)
+    control = _control(argv, cwd, directory) if directory is not None else None
     session = _session(run, a, cwd)
     run, item, before = _reserve(run, a, cwd)
     started = time.monotonic()
-    output, reason, signature = '', '', ''
+    observed, reason, signature = verification.unavailable(), '', ''
+
+    def remaining():
+        return _remaining(cwd, run['run_id'], item, a.check)
 
     def execute():
-        nonlocal output, reason, signature
-        remaining = item['expires'] - time.time()
-        if remaining <= 0:
-            raise ValueError('claim expired before the check could start')
-        code, output, reason, signature = _execute(argv, cwd, min(900, remaining))
-        return code
+        nonlocal observed, reason, signature
+        observed, reason, tail, truncated = verification.observe(argv, cwd, deadline=started + 900, lease=remaining)
+        if observed['exit_code'] and observed['output_sha']:
+            print(text.redact(tail, 20000)[-3000:], file=sys.stderr)
+            # Avoid combining failures with a common tail when the log is truncated.
+            signature = observed['output_sha'] if truncated else _failure_signature(observed['exit_code'], tail)
+        if control and not reason:
+            observed.update(quality='control-failed', learnable=False)
+            if control(started + 900, remaining):
+                observed.update(quality='controlled', learnable=True)
+            else:
+                reason = 'Control did not demonstrate an assertion failure on the bad variant'
+        return observed, reason
 
-    if session:
-        file, guard = session
-        try:
-            code = verification.run(file, a.task_check, argv, execute=execute, guard=guard)
-            if code and not reason:
+    try:
+        if session:
+            file, guard = session
+            if verification.run(file, a.task_check, argv, execute=execute, guard=guard) and not reason:
                 reason = 'Session verification or snapshot changed'
-        except (OSError, ValueError, subprocess.SubprocessError) as exc:
-            code, reason, signature = 1, text.redact(str(exc)), ''
-    else:
-        code = execute()
-    proof = dict(check=a.check, exit_code=code, output_sha=output, command_sha=sha256(command.encode()).hexdigest(),
+        else:
+            execute()
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        reason, signature = text.redact(str(exc)), ''
+    proof = dict(check=a.check, **observed, command_sha=sha256(command.encode()).hexdigest(),
                  duration_ms=round((time.monotonic() - started) * 1000))
     if signature:
         proof['failure_signature'] = signature

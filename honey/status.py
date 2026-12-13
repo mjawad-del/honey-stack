@@ -10,23 +10,23 @@ from honey.rsi import review, store
 
 
 def _workspace_run(state, actions):
-    from honey import checkpoints, run_checks, runbook, scheduler
-    cwd = checkpoints._canonical(os.getcwd())
+    from honey import run_checks, runbook, run_scope, scheduler
+    cwd = runbook.root(os.getcwd())
     task = state.get('task')
-    if task and checkpoints._canonical(task['cwd']) != cwd:
+    if task and runbook.root(task['cwd']) != cwd:
         return None
     run = runbook.read(cwd)
     if not run:
         return None
     run_checks.refresh(run, cwd)
-    nxt = scheduler.next_action(run)
+    nxt = run_scope.next_action(run)
     if run['state'] in ('active', 'paused'):
         actions.insert(0, 'Workspace run · ' + scheduler.describe(nxt))
     return dict(run_id=run['run_id'], revision=run['revision'], goal=run['goal'], state=run['state'],
                 outstanding=[dict(scheduler.summary(s), state=s['state'],
                                   reason=s['reason'] or nxt['blocked'].get(s['id'], ''),
                                   owner=s.get('owner')) for s in run['steps'] if s['state'] != 'passed'],
-                next=nxt)
+                next=nxt, handoff=scheduler.handoff(run, nxt))
 
 
 def report(agent, sid, *, state=None):
@@ -122,6 +122,8 @@ def format_status(result):
     task = result['task']
     lines.append('Task ' + ((task['request'] or task['operation']) + ' · ' + task['workspace'] if task else 'none available'))
     if task:
+        for row in task.get('requirements', []):
+            lines.append(f"  {row['id']} · {row['title']} · {', '.join(row['missing_checks']) or 'fresh'}")
         lines.extend('  Constraint: ' + value for value in task['constraints'])
         checks = ', '.join(row['name'] + ': ' + row['status'] for row in task['check_status'])
         lines.append('  Checks: ' + (checks or 'none required'))

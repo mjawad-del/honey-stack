@@ -204,11 +204,28 @@ def suggestions(settings, *, proposals=None):
         result['reconciled'] = reconciled
     if not settings.get('suggestions'):
         return result
-    from honey.rsi import coach, curate
+    from honey.rsi import coach, curate, propose
     demand, _ = coach.assess_demand(proposals, save=True)
-    pending = [p for p in review.pending(proposals) if p.get('type') in ('toolkit_fix', 'skill_new', 'upstream_port')
-               and (p.get('type') != 'skill_new' or p['id'] in demand)
-               and (p.get('github_issue') or {}).get('state') not in ('published', 'duplicate', 'local')]
+    index = coach._skill_index() if demand else {}
+    pending = []
+    for row in review.pending(proposals):
+        if (row.get('github_issue') or {}).get('state') in ('published', 'duplicate', 'local'):
+            continue
+        if row.get('type') == 'skill_new':
+            if row['id'] not in demand:
+                continue
+            if not propose.skill_issue(row, demand[row['id']], index):
+                result.setdefault('local', []).append({'id': row['id'], 'reason': propose.LOCAL_REASON})
+                continue
+        elif row.get('type') in ('toolkit_fix', 'upstream_port'):
+            # A reflected diagnosis can repeat session text even after redaction.
+            if row.get('repair') or any(isinstance(ev, dict) and ('event' in ev or 'event_id' in ev)
+                                        for ev in row.get('evidence') or []):
+                result.setdefault('local', []).append({'id': row['id'], 'reason': propose.LOCAL_REASON})
+                continue
+        else:
+            continue
+        pending.append(row)
     pending.sort(key=lambda p: (p.get('github_issue') or {}).get('updated', ''))
     issues = None
     for proposal in pending[:20]:
@@ -227,8 +244,12 @@ def suggestions(settings, *, proposals=None):
                 issues = [{'title': issue['title'], 'url': issue['html_url'], 'state': issue.get('state', 'open')}
                           for page in pages for issue in page if 'pull_request' not in issue]
             require_current(settings, proposal)
-            if proposal['type'] == 'skill_new' and proposal['id'] not in coach.assess_demand([proposal], save=True)[0]:
-                continue
+            public_skill = None
+            if proposal['type'] == 'skill_new':
+                current, _ = coach.assess_demand([proposal], save=True)
+                if proposal['id'] not in current:
+                    continue
+                public_skill = propose.skill_issue(proposal, current[proposal['id']], coach._skill_index())
             prefix = 'RSI ' + proposal['id'] + ': '
             found = [issue for issue in issues if issue['title'].startswith(prefix)]
             if len(found) > 1:
@@ -250,16 +271,20 @@ def suggestions(settings, *, proposals=None):
             if found:
                 url = found[0]['url']
             else:
-                # New-skill titles are built from the user's own prompt keywords; never publish them.
-                public_title = ('New skill suggestion for a repeated request' if proposal.get('type') == 'skill_new'
-                                else public_text(proposal.get('title'), 160).replace('\n', ' '))
+                if proposal['type'] == 'skill_new':
+                    if not public_skill:
+                        result.setdefault('local', []).append({'id': proposal['id'], 'reason': propose.LOCAL_REASON})
+                        continue
+                    public_title, body = public_skill
+                else:
+                    public_title = public_text(proposal.get('title'), 160).replace('\n', ' ')
+                    summary = public_text(proposal.get('rationale'), 600) or 'Investigate this potential workflow improvement.'
+                    fix = public_text(proposal.get('fix'), 600) or 'Confirm the diagnosis and prepare a tested change.'
+                    body = '## RSI suggestion\n\n' + summary + '\n\n## Proposed next step\n\n' + fix
                 title = prefix + public_title
-                summary = public_text(proposal.get('rationale'), 600) or 'Investigate this potential workflow improvement.'
-                fix = public_text(proposal.get('fix'), 600) or 'Confirm the diagnosis and prepare a tested change.'
-                body = ('## RSI suggestion\n\n' + summary + '\n\n## Proposed next step\n\n' + fix +
-                        '\n\nThis is an unimplemented suggestion, not a verified defect or an applied change. '
-                        'Confirm the diagnosis and supporting evidence before implementation.\n\n'
-                        'Raw session quotes, personal preferences and local evidence are not included.\n')
+                body += ('\n\nThis is an unimplemented suggestion, not a verified defect or an applied change. '
+                         'Confirm the diagnosis and supporting evidence before implementation.\n\n'
+                         'Raw session quotes, personal preferences and local evidence are not included.\n')
                 with tempfile.TemporaryDirectory(prefix='honey-issue-') as directory:
                     file = os.path.join(directory, 'body.md')
                     store.write_text(file, body)

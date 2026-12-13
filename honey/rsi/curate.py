@@ -42,11 +42,51 @@ def save(rows: list) -> None:
     store.write_jsonl(ledger_file(), sorted(rows, key=lambda b: b.get("id", "")))
 
 
-def _days(ts: str) -> float:
+def _days(ts: str, default=0.0) -> float:
     try:
         return (time.time() - calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ"))) / 86400
-    except Exception:
-        return 0.0
+    except (ValueError, TypeError, OverflowError):
+        return default
+
+
+def _age(b):
+    stamps = (b.get("last_evidence") or b.get("created"), b.get("last_relevant") or "")
+    if not all(isinstance(stamp, str) for stamp in stamps):
+        return float("inf")
+    age = _days(max(stamps), default=float("inf"))
+    return age if age >= 0 else float("inf")
+
+
+def _contradicts(evidence, then):
+    """A leading correction marker ('No, ...') is distinct from a negated action."""
+    quote = re.sub(r"^no[,!:]\s*", "", evidence.get("q", "").strip(), flags=re.I)
+    return text.opposed(quote, then)
+
+
+def ambiguous_project(b):
+    scope = b.get("scope") or ""
+    if not scope.startswith("project:"):
+        return False
+    project = scope.removeprefix("project:")
+    return (not project or paths.legacy_project(project)
+            or any(p != project for p in (b.get("projects") or [])))
+
+
+def _opposing_evidence(b):
+    # Pre-upgrade merges could combine opposite corrections into one observed rule.
+    return b.get("source") == "observed" and any(
+        e.get("quarantined") is False and e.get("q") and _contradicts(e, b["then"])
+        for e in b.get("evidence", []))
+
+
+def eligible(b):
+    """Check at use time too: a background maintenance pass may not have run yet."""
+    if b.get("status") not in ("active", "candidate") or ambiguous_project(b) or _opposing_evidence(b):
+        return False
+    if b.get("status") == "candidate":
+        return not b.get("conflict") and _age(b) <= CANDIDATE_EXPIRE_DAYS
+    days = STALE_DAYS * (USER_STATED_MULT if b.get("source") == "user-stated" else 1)
+    return bool(b.get("deliveries")) or _age(b) <= days
 
 
 def score(b: dict) -> float:
@@ -56,7 +96,7 @@ def score(b: dict) -> float:
 
 
 def scope_for(note_scope: str, agent: str, project: str) -> str:
-    if project and note_scope in ("project", "project:" + project):
+    if project and not paths.legacy_project(project) and note_scope in ("project", "project:" + project):
         return f"project:{project}"
     if note_scope in ("claude", "codex"):
         return f"agent:{note_scope}"
@@ -123,17 +163,24 @@ def _note_record(note_text: str, note_scope: str, agent: str, sid: str, project:
 def _save_note(rows: list, rec: dict, *, preview=False):
     """Merge or append one note record into ledger rows (caller holds store.lock). Returns (bullet, merged)."""
     clean, when, then, scope, ev = rec["clean"], rec["when"], rec["then"], rec["scope"], rec["ev"]
+    match = None
     for b in rows:
-        if b.get("scope") == scope and b.get("status") in ("active", "candidate", "proposed", "stale") \
-                and text.jaccard(b["when"] + " " + b["then"], when + " " + then) >= MATCH:
-            if not preview and (b["when"], b["then"]) != (when[:120], then[:200]):
+        if (b.get("scope") != scope or b.get("status") not in ("active", "candidate", "proposed", "stale")
+                or text.clause(b["when"]) != text.clause(when)):
+            continue
+        if text.opposed(b["then"], then):
+            # An explicit note can replace advice, but must not inherit its votes or guards.
+            if not preview:
                 withdraw_actions(b)
-            b["prev"] = (b.get("prev") or [])[-2:] + [{"when": b["when"], "then": b["then"]}]
-            b.update(when=when[:120], then=then[:200], source="user-stated", orig=clean, status="active",
-                     updated=text.now(), last_evidence=text.now(), activated=b.get("activated") or text.now())
-            b["evidence"] = (b.get("evidence") or [])[-9:] + [ev]
-            b["sessions"] = sorted(set(b.get("sessions", [])) | {ev["sid"]})
-            return b, True
+            b.update(status="superseded", updated=text.now())
+        elif (b["when"], b["then"]) == (when, then) and not b.get("applicability"):
+            match = b
+    if match:
+        match.update(source="user-stated", orig=clean, status="active", updated=text.now(),
+                     last_evidence=text.now(), activated=match.get("activated") or text.now())
+        match["evidence"] = (match.get("evidence") or [])[-9:] + [ev]
+        match["sessions"] = sorted(set(match.get("sessions", [])) | {ev["sid"]})
+        return match, True
     b = new_bullet(when, then, scope, "preference", "user-stated", 2, [ev], "active")
     b["id"] = rec.get("id") or b["id"]  # keep the id already reported for a queued note
     b["orig"] = clean
@@ -321,12 +368,12 @@ def line(b: dict) -> str:
 
 def in_scope(scope: str, agent: str, project: str, skills=()) -> bool:
     """Scope is independent of lifecycle: e.g. a matching candidate can still receive evidence."""
-    return (scope in ("global", "user") or bool(project and scope == f"project:{project}")
+    return (scope in ("global", "user") or bool(project and not paths.legacy_project(project) and scope == f"project:{project}")
             or bool(agent and scope == f"agent:{agent}") or any(scope == f"skill:{name}" for name in skills))
 
 
 def _applies(b: dict, agent: str, project: str) -> bool:
-    if b.get("status") != "active" or not in_scope(b.get("scope"), agent, project):
+    if b.get("status") != "active" or not in_scope(b.get("scope"), agent, project) or not eligible(b):
         return False
     if b.get("deliveries"):
         from honey.rsi import instructions
@@ -403,7 +450,8 @@ def brief(agent: str, project: str) -> tuple:
 
 def skill_notes(skill: str) -> str:
     name = skill.split(":")[-1]
-    notes = sorted((b for b in load() if b.get("status") == "active" and b.get("scope") in (f"skill:{name}", f"skill:{skill}")),
+    notes = sorted((b for b in load() if b.get("status") == "active" and eligible(b)
+                    and b.get("scope") in (f"skill:{name}", f"skill:{skill}")),
                    key=score, reverse=True)[:MAX_SKILL_LINES]
     if not notes:
         return ""
@@ -495,6 +543,25 @@ def observe_only(key: str, rows: list, *, history=None) -> None:
     accounting.observe(key, rows, history)
 
 
+def _matching_rules(rows, scope, when, then, applicability):
+    """Return an exact match and any possible contradictions, never fuzzy support."""
+    target, conflicts = None, []
+    condition, action, applies = map(text.clause, (when, then, applicability))
+    for b in rows:
+        if (b.get("scope") != scope or text.clause(b["when"]) != condition
+                or not (eligible(b) or b.get("status") == "proposed" and b.get("conflict"))):
+            continue
+        prior = text.clause(b.get("applicability", ""))
+        if prior and applies and prior != applies:
+            continue
+        if text.opposed(b["then"], then):
+            conflicts.append(b)
+        elif text.clause(b["then"]) == action and (prior == applies or not prior and not b.get("sessions")):
+            # An empty rule can take its first applicability condition, never pool different ones.
+            target = b
+    return target, conflicts
+
+
 def apply_reflection(result: dict, key: str, ids_map: dict, meta: dict, *, commit_upto=0) -> dict:
     """Validate the reflector's JSON and merge it as itemized ops. The LLM never edits the ledger directly."""
     from honey.rsi import accounting, review
@@ -504,59 +571,65 @@ def apply_reflection(result: dict, key: str, ids_map: dict, meta: dict, *, commi
     by_id = {b["id"]: b for b in rows}
     for c in (result or {}).get("candidates", [])[:5]:
         ev = _evidence(c.get("evidence"), ids_map, key, quar)
-        when, then = text.redact(c.get("when", ""), 120), text.redact(c.get("then", ""), 200)
+        when = clean_when(text.redact(c.get("when", ""), 140))
+        then = clean_then(text.redact(c.get("then", ""), 220))
+        applicability = text.redact(c.get("applicability", ""), 180)
         scope = _scope(c.get("scope"), project, agent)
         if (not meta.get("identity_valid", True) or not in_scope(scope, agent, project, meta.get("skills", ()))
                 or not ev or not (c.get("non_obvious") and c.get("durable") and c.get("material")) or not c.get("counterfactual")
-                or c.get("op") not in ("new", "update", "supersede") or len(when) < 3 or len(then) < 3
+                or c.get("op") not in ("new", "update", "supersede") or not 3 <= len(when) <= 120 or not 3 <= len(then) <= 200
                 or text.injection_hit(when + " " + then) or never_hit(when, then, scope)):
             stats["dropped"] += 1
             continue
         ident = c.get("target_id") or ""
-        if c["op"] == "new" and not ident:
-            target = next((b for b in rows if b.get("scope") == scope and b.get("status") in ("candidate", "active", "stale")
-                           and text.jaccard(b["when"] + " " + b["then"], when + " " + then) >= MATCH), None)
-        else:
-            target = by_id.get(ident)
-            if (not target or c["op"] == "new" or target.get("scope") != scope
-                    or target.get("status") not in ("active", "candidate", "stale")
-                    or ident not in meta.get("existing_ids", by_id) or all(e["quarantined"] for e in ev)):
+        explicit = by_id.get(ident)
+        clean = any(not e["quarantined"] for e in ev)
+        if c["op"] == "new":
+            if ident:
                 stats["dropped"] += 1
                 continue
-        if target and (target.get("source") == "user-stated" or all(e["quarantined"] for e in ev)
-                       or target.get("deliveries") and c.get("op") == "supersede"):
+        elif (not explicit or explicit.get("scope") != scope or not eligible(explicit)
+              or ident not in meta.get("existing_ids", by_id) or not clean
+              or explicit.get("source") == "user-stated" or explicit.get("deliveries")):
+            stats["dropped"] += 1
+            continue
+
+        target, conflicts = _matching_rules(rows, scope, when, then, applicability)
+        wrong_update = c["op"] == "update" and explicit is not target and explicit not in conflicts
+        protected = any(b and b.get("source") == "user-stated" for b in (target, *conflicts))
+        if (wrong_update or protected or (target or conflicts) and not clean
+                or target and target.get("status") == "proposed"
+                or any(not e["quarantined"] and _contradicts(e, then) for e in ev)):
             stats["dropped"] += 1
             continue
         sev = max(1, min(3, int(c.get("severity", 1))))
-        if target and c.get("op") != "supersede":
-            if key not in target.get("sessions", []):
-                target["sessions"] = sorted(set(target.get("sessions", [])) | {key})
+        if target:
             past = target.get("evidence") or []
             seen = {e.get("event_id") for e in past}
             fresh = [e for e in ev if e["event_id"] not in seen]
             if not fresh:
                 continue
+            target["sessions"] = sorted(set(target.get("sessions", [])) | {key})
             target["evidence"] = (past + fresh[:2])[-10:]
             target["severity"] = max(target.get("severity", 1), sev)
             target["last_evidence"] = target["updated"] = text.now()
-            if target.get("status") == "stale":
-                target["status"] = "active" if target.get("helpful", 0) >= 1 else "candidate"
+            target["applicability"] = applicability
             if project and project not in target.get("projects", []):
                 target["projects"] = target.get("projects", []) + [project]
         else:
             b = new_bullet(when, then, scope, c.get("kind", "pattern"), "observed", sev, ev, "candidate")
-            b["applicability"] = text.redact(c.get("applicability", ""), 180)
+            b["applicability"] = applicability
             b["why"] = text.redact(c.get("counterfactual", ""), 180)
             b["projects"] = [project] if project else []
-            if target:  # supersede
-                target["status"], target["superseded_by"] = "superseded", b["id"]
-                b["supersedes"] = [target["id"]]
-                for k in ("helpful", "harmful", "relevant"):
-                    b[k] = target.get(k, 0)
-                b["sessions"] = sorted(set(b["sessions"]) | set(target.get("sessions", [])))
+            if explicit and not conflicts and c["op"] == "supersede":
+                explicit.update(status="superseded", superseded_by=b["id"])
+                b["supersedes"] = [explicit["id"]]
             rows.append(b)
             by_id[b["id"]] = b
             target = b
+        if conflicts:
+            for rule in [target, *conflicts]:
+                rule.update(status="proposed", conflict=True, updated=text.now())
         proposed = c.get("enforcer") if isinstance(c.get("enforcer"), dict) else {}
         if proposed.get("level") in ENFORCER_LEVELS and repeated(target) and not isinstance(target.get("enforcer"), dict):
             suggestion = text.redact(str(proposed.get("suggestion") or ""), 160)
@@ -565,13 +638,15 @@ def apply_reflection(result: dict, key: str, ids_map: dict, meta: dict, *, commi
         attach_enforcer(target)
         stats["candidates"] += 1
     order = {sid: int(sid[1:]) if re.fullmatch(r"s[0-9]+", sid) else i for i, sid in enumerate(ids_map, 1)}
+    exposure = meta.get("exposure", {})
     for lab in (result or {}).get("bullet_labels", [])[:25]:
         b = by_id.get(lab.get("id", ""))
-        after = meta.get("injected_after", {}).get(lab.get("id"), 0)
-        evidence = [e for e in _evidence(lab.get("evidence"), ids_map, key, quar) if order[e["ev"]] > after]
-        if (not b or not meta.get("identity_valid", True) or b.get("status") != "active"
+        evidence = [e for e in _evidence(lab.get("evidence"), ids_map, key, quar)
+                    if lab.get("id") in exposure.get(e["ev"], {})]
+        if (not b or not meta.get("identity_valid", True) or b.get("status") != "active" or not eligible(b)
                 or not in_scope(b.get("scope"), agent, project, meta.get("skills", ()))
-                or b["id"] not in meta.get("injected_ids", by_id) or not any(not e["quarantined"] for e in evidence)):
+                or meta.get("rule_versions", {}).get(b["id"]) != rule_version(b)
+                or not any(not e["quarantined"] for e in evidence)):
             continue
         field = {"helpful": "helpful", "violated": "violations", "harmful": "harmful"}.get(lab.get("label"))
         if field:
@@ -585,6 +660,7 @@ def apply_reflection(result: dict, key: str, ids_map: dict, meta: dict, *, commi
             if field == "violations":
                 entries = b.setdefault("violation_evidence", [])
                 commands = [ids_map[e["ev"]] for e in evidence if e["event"] == "tool"
+                            and exposure[e["ev"]][b["id"]] == exposure[source["ev"]][b["id"]]
                             and order[e["ev"]] < order[source["ev"]] and e.get("task") == source.get("task")]
                 linked = [{"id": event_id(key, row), "kind": row.get("command_kind", "shell")}
                           for row in commands if row.get("cmd") and not row.get("xc")
@@ -672,27 +748,27 @@ def maintain() -> dict:
             b["when"] = clean_when(b["when"])
         if b.get("then") and clean_then(b["then"]) != b["then"]:
             b["then"] = clean_then(b["then"])
+        if st in ("active", "candidate") and (ambiguous_project(b) or _opposing_evidence(b)):
+            b.update(status="proposed", conflict=True, updated=now)
+            moved["demoted"] += 1
+            continue
         if st in ("active", "candidate", "proposed", "stale"):
             attach_enforcer(b)
-        last = max(b.get("last_evidence") or "", b.get("last_relevant") or "") or b.get("created", now)
-        age = _days(last)
+        age = _age(b)
         user = b.get("source") == "user-stated"
         if st == "candidate":
-            if never_hit(b.get("when", ""), b.get("then", ""), b.get("scope")):
+            if age > CANDIDATE_EXPIRE_DAYS or never_hit(b.get("when", ""), b.get("then", ""), b.get("scope")):
                 b.update(status="archived", updated=now)
                 moved["archived"] += 1
                 continue
-            for evidence in b.get("evidence", []):
-                if evidence.get("quarantined"):
-                    revalidate_evidence(evidence, events)
-            clean = any(not e.get("quarantined") for e in b.get("evidence", [])) or user
-            corr3 = b.get("severity", 1) >= 3 and any("correction" in (e.get("sig") or []) for e in b.get("evidence", []))
-            if (len(b.get("sessions", [])) >= need or user or corr3) and b.get("helpful", 0) >= b.get("harmful", 0) and clean:
+            # Count only distinct sessions with attributable user evidence. A high
+            # severity or a stale sessions list cannot replace independent agreement.
+            support = {e["sid"] for e in b.get("evidence", []) if e.get("sid")
+                       and revalidate_evidence(e, events) and not _contradicts(e, b["then"])}
+            if (eligible(b) and (user or len(support) >= need)
+                    and b.get("helpful", 0) >= b.get("harmful", 0)):
                 b.update(status="active", activated=now, updated=now)
                 moved["activated"] += 1
-            elif age > CANDIDATE_EXPIRE_DAYS:
-                b.update(status="archived", updated=now)
-                moved["archived"] += 1
         elif st == "active":
             if b.get("deliveries"):
                 continue  # a permanent instruction still needs its brief on uncovered hosts

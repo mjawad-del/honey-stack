@@ -96,12 +96,16 @@ class DelusionalProtocol(unittest.TestCase):
         gaps = [e for e in self.events_for("claude-nobase") if e["e"] == "receipt_gap"]
         self.assertEqual([g["kind"] for g in gaps], ["delusional_baseline"], gaps)
 
+        def benchmark(ms):
+            return {"exit_code": 0, "stdout": json.dumps(dict(metric="latency", unit="ms", value=ms,
+                                                             workload="rollup", input_size=1000, environment="local"))}
+
         # Case 2: Pre-edit baseline ran, but reply claims "20x faster" without reporting before -> after -> delusional_delta.
         self.event("SessionStart", sid="nodelta", source="startup")
         self.event("UserPromptSubmit", sid="nodelta", prompt="honey delusional once: optimize rollup.py")
         self.event("PostToolUse", sid="nodelta", tool_name="Bash",
                    tool_input={"command": "python3 bench.py"},
-                   tool_response={"exit_code": 0}, tool_use_id="b1")
+                   tool_response=benchmark(412), tool_use_id="b1")
         self.event("PostToolUse", sid="nodelta", tool_name="Edit",
                    tool_input={"file_path": str(self.project / "rollup.py"), "new_string": "x"},
                    tool_response={}, tool_use_id="e2")
@@ -118,15 +122,15 @@ class DelusionalProtocol(unittest.TestCase):
         self.event("UserPromptSubmit", sid="good", prompt="honey delusional once: optimize rollup.py")
         self.event("PostToolUse", sid="good", tool_name="Bash",
                    tool_input={"command": "python3 bench.py"},
-                   tool_response={"exit_code": 0}, tool_use_id="b3")
+                   tool_response=benchmark(412), tool_use_id="b3")
         self.event("PostToolUse", sid="good", tool_name="Edit",
                    tool_input={"file_path": str(self.project / "rollup.py"), "new_string": "x"},
                    tool_response={}, tool_use_id="e3")
         self.event("PostToolUse", sid="good", tool_name="Bash",
-                   tool_input={"command": "pytest test_rollup.py"},
-                   tool_response={"exit_code": 0}, tool_use_id="c3")
+                   tool_input={"command": "python3 bench.py"},
+                   tool_response=benchmark(11), tool_use_id="c3")
         self.event("Stop", sid="good",
-                   last_assistant_message="Optimized rollup.py (412 ms -> 11 ms, 37x faster).\nVerdict: VERIFIED\nChecks run: bench.py + pytest pass.")
+                   last_assistant_message="Optimized rollup.py (latency 412 ms -> 11 ms, 37x faster).\nVerdict: VERIFIED\nChecks run: bench.py before and after.")
         gaps3 = [e for e in self.events_for("claude-good") if e["e"] == "receipt_gap"]
         self.assertEqual(gaps3, [], gaps3)
 
@@ -148,12 +152,13 @@ class DelusionalProtocol(unittest.TestCase):
         reports_dir = self.root / "reports"
         reports_dir.mkdir()
 
-        def write_report(name, delusional, speedup, passed=True, model="claude-sonnet"):
+        def write_report(name, delusional, speedup, passed=True, model="claude-sonnet", pair_id="1"):
             path = reports_dir / f"{name}.json"
             path.write_text(
                 json.dumps({
                     "schema_version": 1,
                     "name": name,
+                    "pair_id": pair_id,
                     "task": "perf-n2-rollup",
                     "baseline": "abc123",
                     "model": model,
@@ -168,9 +173,9 @@ class DelusionalProtocol(unittest.TestCase):
             return str(path)
 
         c1 = write_report("off-1", False, 2.0)
-        c2 = write_report("off-2", False, 2.4)
+        c2 = write_report("off-2", False, 2.4, pair_id="2")
         t1 = write_report("on-1", True, 35.0)
-        t2 = write_report("on-2", True, 41.0)
+        t2 = write_report("on-2", True, 41.0, pair_id="2")
         res = json.loads(self.cli("experiment", "compare", "--ab", c1, c2, t1, t2, "--json"))
         self.assertEqual(res["verdict"], "treatment_better")
         self.assertEqual(res["control"]["metrics"]["speedup"], 2.2)

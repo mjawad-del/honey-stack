@@ -7,7 +7,7 @@ import os
 import subprocess
 import sys
 
-from honey import checkpoints, local, runbook, run_checks, scheduler, scope, tasks
+from honey import checkpoints, local, runbook, run_checks, run_scope, scheduler, scope, tasks
 from honey.rsi import procedures, text
 
 
@@ -35,6 +35,11 @@ def parser():
     start.add_argument('--workers', type=int, default=1)
     start.add_argument('--attempts', type=int, default=3)
     start.add_argument('--lease', type=int, default=1800, help='claim lifetime in seconds')
+    amend = command('amend', 'synchronize the original execution task and revoke outdated claims')
+    amend.add_argument('--from-task', action='store_true', required=True)
+    amend.add_argument('--run-id', required=True)
+    amend.add_argument('--revision', type=int, required=True)
+    command('reconcile', 'inspect an uncertain publication at its pinned destination without publishing')
     command('next', 'the next eligible action')
     command('status', 'show every step and current evidence')
     command('handoff', 'summarize the goal and remaining work without transferring authority')
@@ -42,9 +47,11 @@ def parser():
     claim.add_argument('--worker', required=True)
     claim.add_argument('--step')
     claim.add_argument('--revision', type=int)
+    claim.add_argument('--run-id', help='expected run from next, with --revision')
     batch = command('dispatch', 'assign a non-overlapping batch to named workers in one revision')
     batch.add_argument('--worker', action='append', required=True)
     batch.add_argument('--revision', type=int)
+    batch.add_argument('--run-id', help='expected run from next, with --revision')
     command('renew', 'extend a live claim').add_argument('--claim', required=True)
     fail = command('fail', 'record an unresolved issue and release ownership')
     fail.add_argument('--claim', required=True)
@@ -59,6 +66,7 @@ def parser():
     check.add_argument('--claim', required=True)
     check.add_argument('--check', required=True)
     check.add_argument('--task-check', help='also run this integration check for the originating session task')
+    check.add_argument('--control-dir', help='independent broken checkout where the identical test must fail')
     check.add_argument('--session', help='originating session for --task-check')
     delivery = command('deliver', 'reconcile the requested pull request against HEAD')
     delivery.add_argument('--claim', required=True)
@@ -74,12 +82,25 @@ def parser():
     return root
 
 
-def _plan(a, cwd, state):
+def _plan(a, cwd, state, caller=None):
+    def rebase(paths, original):
+        prefix = os.path.relpath(checkpoints._canonical(original), cwd).replace(os.sep, '/')
+        if prefix == '.':
+            return paths
+        return [prefix if p == '.' else prefix + '/' + runbook.path(p) for p in paths]
+
     if a.plan:
         if a.constraint or a.exclude or a.check or a.target or a.base is not None or a.draft or a.integration_check:
             raise ValueError('put constraints, checks, targets and delivery settings in the plan')
-        return local.read_object(a.plan, 128 * 1024, no_links=True)
+        spec = local.read_object(a.plan, 128 * 1024, no_links=True)
+        if isinstance(spec.get('steps'), list):
+            for row in spec['steps']:
+                for field in ('writes', 'inputs', 'outputs'):
+                    if isinstance(row, dict) and isinstance(row.get(field), list):
+                        row[field] = rebase(row[field], caller or cwd)
+        return spec
     constraints, targets, checks = [], [], []
+    rows = []
     goal = a.goal
     if a.from_task:
         if tasks.ownership_lost(state):
@@ -88,31 +109,43 @@ def _plan(a, cwd, state):
         contract = scope.from_task(current)
         if (contract['mode'] != 'execute' or contract['read_only']
                 or contract['operation'] not in ('code', 'generic')
-                or checkpoints._canonical(current.get('cwd', '')) != cwd):
+                or runbook.root(current.get('cwd', '')) != cwd):
             raise ValueError('an execution task in this workspace is required')
+        if contract.get('scope_incomplete'):
+            raise ValueError('incomplete task scope. Use an explicit plan covering the full request')
+        rows = contract.get('requirements', [])
+        if any(r['operation'] not in ('code', 'generic') for r in rows):
+            raise ValueError('only software tasks can be adopted into a run')
         goal, constraints, checks = contract['request'], contract['constraints'], contract['checks']
         # The saved workspace may use a Windows short name. Relativize before switching roots.
         targets = [checkpoints._portable_target(p, current['cwd']).replace(os.sep, '/')
                    for p in contract['targets']]
+        targets = rebase(targets, current['cwd'])
+    targets += rebase(a.target or [], caller or cwd)
     checks = list(dict.fromkeys(checks + (a.check or []))) or ['tests']
-    asks = runbook.asks(goal) if goal else []
-    items = [dict(id=f'ask-{i}' if asks else 'implement', title=title,
-                  writes=targets + (a.target or []) or ['.'], checks=checks)
-             for i, title in enumerate(asks or [goal], 1)]
+    if rows:
+        items = [dict(id=row['id'] if len(rows) > 1 else 'implement', title=row['title'],
+                      writes=targets or ['.'], checks=list(dict.fromkeys(row['checks'] + (a.check or []))))
+                 for row in rows]
+    else:
+        asks = runbook.asks(goal) if goal else []
+        items = [dict(id=f'ask-{i}' if asks else 'implement', title=title,
+                      writes=targets or ['.'], checks=checks)
+                 for i, title in enumerate(asks or [goal], 1)]
     return dict(goal=goal, steps=items, constraints=constraints + (a.constraint or []), exclusions=a.exclude or [],
                 integration_checks=a.integration_check or ['integration'], base=a.base, draft=a.draft)
 
 
 def _view(run, cwd):
-    hidden = {'claim', 'shown'}
+    hidden = {'claim', 'shown', 'refresh_inputs'}
     if run['learning'] != 'advisory':
         hidden.add('recovery')
     steps = [{k: v for k, v in s.items() if k not in hidden} for s in run['steps']]
-    nxt = scheduler.next_action(run)
+    nxt = run_scope.next_action(run)
     if nxt.get('step'):
         nxt.update(procedures.advise(run, scheduler.step(run, nxt['step']), cwd))
-    public = {k: v for k, v in run.items() if k not in ('history', 'lessons', 'origin')}
-    return dict(public, steps=steps, next=nxt)
+    public = {k: v for k, v in run.items() if k not in ('history', 'lessons', 'origin', 'binding')}
+    return dict(public, steps=steps, next=nxt, handoff=scheduler.handoff(run, nxt))
 
 
 def _assignment(run, item, advice):
@@ -137,12 +170,15 @@ def _dispatch(run, workers, cwd):
 
 
 def operate(a, cwd):
+    caller = checkpoints._canonical(cwd)
+    cwd = runbook.root(caller)
     if a.action == 'start':
         sid = local.session_id(a)
         state = local.read_session(local.session_file(a.agent, sid)) if sid else {}
-        run = runbook.new(cwd, _plan(a, cwd, state), a.agent, a.workers, a.attempts, a.lease)
+        run = runbook.new(cwd, _plan(a, cwd, state, caller), a.agent, a.workers, a.attempts, a.lease)
         if a.from_task:
-            run['origin'] = runbook.task_key(a.agent, sid, state['task'])
+            run_scope.bind(run, sid, state['task'], list(dict.fromkeys(a.check or [])))
+        run_scope.guard_delivery(run)
         run['learning'] = a.learning
         if procedures.disabled(state):
             run['learning'] = 'off'
@@ -163,6 +199,17 @@ def operate(a, cwd):
         procedures.feedback(run, a)
         runbook.save(run, a.action)
         return dict(lessons=run['lessons'], history=run['history'])
+    if a.action == 'reconcile':
+        from honey import run_delivery
+        run_delivery.reconcile(run)
+        return _view(run, cwd)
+    if a.action == 'amend':
+        if (a.run_id, a.revision) != (run['run_id'], run['revision']):
+            raise ValueError('stale run identity or revision')
+        run_scope.amend(run, cwd)
+        return _view(run, cwd)
+    if a.action in ('check', 'deliver', 'finish', 'dispatch', 'renew', 'retry'):
+        run_scope.require_current(run)
     if a.action == 'check':
         run, failed = run_checks.verify(run, a, cwd)
         return dict(_view(run, cwd), failed=failed)
@@ -181,14 +228,21 @@ def operate(a, cwd):
                 raise ValueError('workspace changed during PR confirmation')
         run['state'] = 'complete'
         procedures.finish(run)
-        runbook.save(run, 'finished')
+        run_scope.save_current(run, 'finished')
         return _view(run, cwd)
     if a.action not in ('start', 'status', 'next', 'handoff'):
+        if a.action in ('claim', 'dispatch') and a.run_id is not None:
+            if a.run_id != run['run_id'] or a.revision is None:
+                raise ValueError('stale run identity or missing --revision')
         if getattr(a, 'revision', None) not in (None, run['revision']):
             raise ValueError('stale run revision')
         if a.action == 'dispatch':
             return _dispatch(run, a.worker, cwd)
         item = scheduler.transition(run, a, cwd)
+        # A read-only integration reservation can race a new request. Acceptance
+        # still checks the origin independently before executing any command.
+        if a.action == 'claim' and item['id'] != 'integrate':
+            run_scope.require_current(run)
         if a.action in ('claim', 'renew'):
             advice = procedures.advise(run, item, cwd, claim=a.action == 'claim')
         runbook.save(run, a.action, item)
@@ -231,6 +285,16 @@ def render(view):
         lines.append(f"  {s['id']} · {state}{owner} · {s['skill']} · {s['title']}")
         if s.get('reason') or s['id'] in nxt['blocked']:
             lines.append('    ' + (s['reason'] or nxt['blocked'][s['id']]))
+    handoff = view.get('handoff', {})
+    for step, info in handoff.get('stale', {}).items():
+        lines.append(f"  Recheck {step} · scope {', '.join(info['paths'])}")
+    failure = handoff.get('last_failure')
+    if failure:
+        lines.append(f"Last failure · {failure['step']} · {failure['check']} · exit {failure['exit_code']}")
+    for step, reason in nxt.get('concurrency', {}).get('limited_by', {}).items():
+        lines.append(f"  Waiting · {step} · {reason}")
+    if nxt.get('decisive_check'):
+        lines.append('Check first · ' + nxt['decisive_check'])
     lines.append('Next  ' + scheduler.describe(nxt))
     if nxt.get('recovery'):
         tip = nxt['recovery']

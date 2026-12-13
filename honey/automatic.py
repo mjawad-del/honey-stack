@@ -66,16 +66,27 @@ def _capture(ctx, prompt):
     for value in recall.directives(prompt):
         if value.casefold() not in seen:
             if len(values) == 12:
+                task['scope_incomplete'] = True
                 raise ValueError('at most 12 task constraints; consolidate the requirements without dropping any')
             values.append(value)
             seen.add(value.casefold())
+    if 'scope_revision' in task and values != task.get('constraints', []):
+        task['scope_revision'] += 1
+        task.pop('latest_attempts', None)
+        added = values[len(task.get('constraints', [])):]
+        if not all(re.fullmatch(r"(?:do not|don['’]?t|never) (?:push|commit|merge|deploy|publish|ship)[.!]?",
+                                v, re.I) for v in added):
+            task['evidence'] = {}
+            task['calls'] = []
     task['constraints'] = values
     ctx.dirty = True
     info = _state(ctx)
     lines = []
-    if info.get('announced_task') != task.get('id'):
+    if (info.get('announced_task') != task.get('id')
+            or info.get('announced_revision') != task.get('scope_revision')):
         lines.append(_task_status(task, ctx.state))
         info['announced_task'] = task.get('id')
+        info['announced_revision'] = task.get('scope_revision')
     try:
         comparisons = _cached_comparisons(info.get('comparisons', []))
     except ValueError as exc:
@@ -337,7 +348,7 @@ def _recover(ctx, prompt):
             restored = {'turn': ctx.state.get('turn', 0)}
             task = tasks.create(restored, contract['request'], contract['mode'], contract['operation'], cwd,
                                 contract['targets'], contract['checks'], read_only=contract['read_only'],
-                                task_constraints=contract['constraints'])
+                                task_constraints=contract['constraints'], contract=contract)
             # Transfer the same bounded scope under the workspace lock, before a second
             # session can select it. A missing destination is recoverable after expiry.
             claim = dict(old, session_id=ctx.sid, task_id=task['id'], scope=contract, updated_at=time.time(),
@@ -402,7 +413,8 @@ def _available_scope(row, cwd):
     contract = _contract(task, cwd)
     if claimed:
         # A crashed owner may have added targets or restrictions before its first boundary save.
-        if all(contract[k] == row['scope'][k] for k in scope.FIELDS - {'targets', 'constraints'}):
+        if all(contract.get(k) == row['scope'].get(k)
+               for k in (scope.FIELDS | scope.TRACKING) - {'targets', 'constraints', 'scope_revision'}):
             return contract
     elif contract == row['scope'] and (observed['received_events'] <= row['event_count']
                                       or observed.get('last_event') in BOUNDARIES):

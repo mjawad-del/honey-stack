@@ -19,7 +19,8 @@ RESERVED = ('integrate', 'deliver')
 FIELDS = {'id', 'title', 'needs', 'checks', 'writes', 'inputs', 'outputs', 'skill'}
 STATE_FIELDS = {'state', 'attempt', 'results', 'reason', 'claim', 'owner', 'expires', 'checking',
                 'routing', 'started_at', 'claimed_revision', 'failure', 'effect', 'shown', 'eligible', 'repeated',
-                'reported_change', 'recovery', 'recovery_shown'}
+                'reported_change', 'recovery', 'recovery_shown', 'refreshes', 'refresh_inputs',
+                'abandoned', 'failures'}
 RUN_FIELDS = {'schema_version', 'workspace', 'run_id', 'state', 'goal', 'agent', 'constraints',
               'steps', 'delivery', 'revision', 'workers', 'attempts', 'lease', 'created', 'events',
               'lessons', 'history', 'peak_workers', 'learning', 'workflow', 'origin', 'exclusions'}
@@ -29,6 +30,17 @@ class Conflict(ValueError):
     """Another owner advanced the journal between a read and a conditional write."""
 
 
+def root(cwd):
+    """Use the nearest worktree boundary, including Git files in linked worktrees and submodules."""
+    current = start = checkpoints._canonical(cwd)
+    while not os.path.lexists(os.path.join(current, '.git')):
+        parent = os.path.dirname(current)
+        if current == parent:
+            return start
+        current = parent
+    return current
+
+
 def asks(prompt):
     """Split explicit action lists only. Preserve the original request including restrictions."""
     from honey import intent, recall
@@ -36,7 +48,16 @@ def asks(prompt):
     body = recall.action_text(prompt)
     if intent.question_only(body) or intent.status_check(body) or tasks.INSPECT.search(body):
         return []
-    items = intent.items(body)
+    items = intent.items(prompt)
+    if not items and ',' in body and '\n' not in prompt and len(prompt) <= tasks.REQUEST_LIMIT:
+        # Split only parallel imperatives. Keep lists of nouns and quoted operands intact.
+        verbs = r'(?:repair|fix|update|write|create|implement|add|preserve|keep|open|run|test|verify|document)'
+        if re.match(r'^\s*(?:please )?' + verbs + r'\b', body, re.I):
+            cuts = list(re.finditer(r'(?:,\s*(?:and\s+)?|\s+and\s+)(?=' + verbs + r'\b)', body, re.I))
+            if cuts and len(cuts) < 9:
+                starts = [0] + [m.end() for m in cuts]
+                ends = [m.start() for m in cuts] + [len(prompt)]
+                return [prompt[a:b].strip() for a, b in zip(starts, ends)]
     if not items or any(not coach._action(item) for item in items):
         return []
     return items
@@ -49,7 +70,7 @@ def _hint(ctx, prompt):
     task = ctx.state.get('task') or {}
     run = read(cwd)
     if run and run['state'] in ('active', 'paused'):
-        key = [run['run_id'], run['revision'], task.get('id')]
+        key = [run['run_id'], run['revision'], task.get('id'), task.get('scope_revision')]
         if prompt and ctx.state.get('run_hint') == key:
             return ''
         ctx.state['run_hint'] = key
@@ -71,7 +92,9 @@ def task_key(agent, sid, task):
     """Only the initiating task may opt in to recording its own live integration command."""
     if not isinstance(task, dict) or not task.get('id'):
         raise ValueError('missing origin task')
-    fields = (agent, sid, task['id'], task.get('cwd'), task.get('constraints'), task.get('checks'))
+    fields = (agent, sid, task['id'], task.get('cwd'), task.get('constraints'), task.get('checks'),
+              task.get('mode'), task.get('operation'), task.get('read_only'), tasks.declared_targets(task),
+              task.get('request'), task.get('requirements'), task.get('scope_revision'), task.get('scope_incomplete'))
     return sha256(json.dumps(fields, sort_keys=True).encode()).hexdigest()
 
 
@@ -122,7 +145,7 @@ def _step(spec, index, *, system=False):
     name = identifier(spec.get('id'))
     if name in RESERVED and not system:
         raise ValueError(f'{name} is a reserved step')
-    title = label(spec.get('title', name), 600)
+    title = label(spec.get('title', name), tasks.REQUEST_LIMIT)
     skill = spec.get('skill')
     source = 'system' if system else 'explicit'
     if skill is None:
@@ -172,7 +195,7 @@ def new(cwd, spec, agent, workers, attempts, lease):
     from honey.rsi import coach, procedures
     if set(spec) - {'goal', 'steps', 'constraints', 'exclusions', 'base', 'draft', 'integration_checks'}:
         raise ValueError('unknown plan field')
-    goal = label(spec.get('goal'), 600)
+    goal = label(spec.get('goal'), tasks.REQUEST_LIMIT)
     rows = spec.get('steps')
     if not isinstance(rows, list) or not 1 <= len(rows) <= MAX_STEPS:
         raise ValueError(f'a plan requires 1–{MAX_STEPS} steps')
@@ -194,7 +217,7 @@ def new(cwd, spec, agent, workers, attempts, lease):
     constraints = tasks.constraints(spec.get('constraints', []))
     exclusions = tasks.constraints(spec.get('exclusions', []))
     workflow = procedures.workflow(cwd, steps, goal, constraints, exclusions, delivery)
-    return dict(schema_version=1, workspace=automatic._workspace(cwd)[1], run_id=uuid.uuid4().hex,
+    return dict(schema_version=1, workspace=automatic._workspace(root(cwd))[1], run_id=uuid.uuid4().hex,
                 state='active', goal=goal, agent=agent, constraints=constraints, exclusions=exclusions,
                 steps=steps, workflow=workflow, origin=None, delivery=delivery, revision=0, workers=bounded(workers, 1, 8),
                 attempts=bounded(attempts, 1, 20), lease=bounded(lease, 1, 86400),
@@ -229,7 +252,7 @@ def _validate_progress(step, revision):
 
 
 def validate(run, key):
-    if (set(run) != RUN_FIELDS or type(run.get('schema_version')) is not int or run['schema_version'] != 1
+    if (set(run) - {'binding'} != RUN_FIELDS or type(run.get('schema_version')) is not int or run['schema_version'] != 1
             or run.get('workspace') != key or not _hex(run.get('run_id'), 32)
             or run.get('agent') not in ('codex', 'claude')
             or run.get('state') not in ('active', 'paused', 'cancelled', 'complete')
@@ -248,7 +271,7 @@ def validate(run, key):
     bounded(run.get('attempts'), 1, 20)
     bounded(run.get('lease'), 1, 86400)
     bounded(run.get('revision'), 1, 10 ** 12)
-    label(run.get('goal'), 600)
+    label(run.get('goal'), tasks.REQUEST_LIMIT)
     if any(tasks.constraints(run[k]) != run[k] for k in ('constraints', 'exclusions')):
         raise ValueError('invalid scope description')
     delivery = run['delivery']
@@ -271,12 +294,12 @@ def validate(run, key):
                 or step['skill'] not in _items(routing['considered'], identifier, 2)
                 or not _hex(routing['skill_sha'])):
             raise ValueError('invalid skill routing')
-        label(step['title'], 600)
+        label(step['title'], tasks.REQUEST_LIMIT)
         _items(step['needs'], identifier, MAX_STEPS)
         _items(step['inputs'], path, 20)
         _items(step['writes'], path, 20)
         _items(step['outputs'], path, 20)
-        bounded(step.get('attempt'), 0, run['attempts'])
+        run_records.attempts(step, run['attempts'])
         if (not _items(step['checks'], identifier) or not isinstance(step.get('results'), dict)
                 or set(step['results']) - set(step['checks']) or
                 not isinstance(step.get('reason'), str) or
@@ -294,6 +317,8 @@ def validate(run, key):
             or (delivery and (run['steps'][-1]['needs'] != ['integrate']
                               or run['steps'][-1]['checks'] != ['pull-request']))):
         raise ValueError('invalid integration step')
+    from honey import run_scope
+    run_scope.validate(run)
     run_records.transitions(run)
     if run['state'] == 'complete' and any(s['state'] != 'passed' for s in run['steps']):
         raise ValueError('run is incomplete')
@@ -305,11 +330,13 @@ def validate(run, key):
 def _read(file, fd, key):
     data = local.read_object(file, MAX_BYTES, no_links=True, dir_fd=fd)
     validate(data, key)
+    from honey.rsi import procedures
+    procedures.expire_recoveries(data)
     return data
 
 
 def read(cwd):
-    key = automatic._workspace(cwd)[1]
+    key = automatic._workspace(root(cwd))[1]
     try:
         with checkpoints._directory(key, False, bucket='workflows') as (directory, fd):
             return _read(automatic._filename(directory, fd, 'run.json'), fd, key)
@@ -331,6 +358,8 @@ def save(run, event, step=None, *, starting=False, observation=None):
                 raise ValueError('an active run already owns this workspace. Inspect honey run next')
             if current:
                 run['lessons'], run['history'] = current['lessons'], current['history']
+                # Legacy hosts sent only a revision. Never recycle it across runs.
+                run['revision'] = current['revision']
         elif not current or (current['run_id'], current['revision']) != (run['run_id'], run['revision']):
             raise Conflict('run changed concurrently. Reload honey run next')
         run['revision'] += 1

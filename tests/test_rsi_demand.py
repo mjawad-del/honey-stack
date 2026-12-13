@@ -96,12 +96,14 @@ class Demand(unittest.TestCase):
         self.assertEqual(len(self.saved(row)["evidence"]), 4)  # Retain historical evidence locally.
 
     def test_newly_available_skill_during_issue_lookup_prevents_create(self):
-        row = self.proposal("new", ["Open a PR against staging", "Open a PR against main"])
+        row = self.proposal("new", ["Validate CSV headers against a schema."] * 2)
         source = paths.path("source")
+        store.write_text(os.path.join(source, "skills", "database", "SKILL.md"), "description: schema")
         store.write_json(paths.path("config.json"), {"rsi": {"publish": self.settings}})
         def request(*args):
             if args[0] == "api":
-                store.write_text(os.path.join(source, "skills", "ship", "SKILL.md"), "description: Open a PR")
+                store.write_text(os.path.join(source, "skills", "tables", "SKILL.md"),
+                                 "description: Validate CSV headers against a schema.")
                 return "[[]]"
             return "https://github.com/example/honey/issues/1"
         with patch.object(paths, "source_repo", return_value=source), \

@@ -43,7 +43,7 @@ Each worker brief stands alone: the item text with its exact values, the files i
 
 Without a subagent tool, run every item inline in the same order.
 
-Use `honey run claim --worker NAME --json` for one step. For independent workers in the same checkout, use `honey run dispatch --revision R --worker NAME --worker NAME2 --json` with the current revision. Only launch returned assignments. Pass each token privately to its owner. Respect host limits, current claims and workspace boundaries. Check the integration tree separately for changes made in other worktrees.
+Use `honey run claim --worker NAME --json` for one step. For independent workers in the same checkout, use `honey run dispatch --run-id ID --revision R --worker NAME --worker NAME2 --json` with the current revision. Only launch returned assignments. Pass each token privately to its owner. Respect host limits, current claims and workspace boundaries. Check the integration tree separately for changes made in other worktrees.
 
 ## 3. Work each item
 
@@ -61,6 +61,8 @@ Native hooks record explicit constraints and maintain a rolling recovery scope/h
    ```
 
 Done when (per item): its check passed this turn and the box is ticked, or a blocker line names the evidence and what would unblock it.
+
+If the user adds work, read the task handoff and `honey run next --json`. For a matching task-backed run, review `honey run amend --from-task --run-id ID --revision R` before reassigning revoked claims. Respect withdrawn delivery and recheck integration.
 
 For a run, supply the actual check via `honey run check --claim TOKEN --check NAME -- COMMAND`. Diagnose failures before `honey run retry --step ID`. Add `--recovery fix-implementation` when that describes the correction. Record an external blocker with `honey run fail --claim TOKEN --reason TEXT`. Inspect `next` after every transition or interruption. Renew a busy claim before expiry. Work through the integration check, any requested delivery and `honey run finish`. Recheck changed inputs. If a scope conflicts with the latest user request, stop using that plan and preserve unrelated work.
 

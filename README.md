@@ -68,6 +68,8 @@ honey run next --json
 honey run claim --worker developer --json
 ```
 
+A user can ask “Status?” and then “Also fix JSON export.” For a run started with `--from-task`, the first message leaves the request intact. The second adds a separate check. Inspect `honey run next --json`, then use `honey run amend --from-task --run-id ID --revision R` to bring the existing run up to date. Unchanged results remain subject to file freshness. Integration runs again.
+
 Use `honey status` to see the goal, outstanding work, owner and next action after an interruption. `honey run lessons` shows checks and recoveries from comparable completed work. Advice stays local and can be retired. [Complete examples including parallel work, recovery and PR verification](docs/orchestration.md)
 
 ### Inspect or save a named milestone

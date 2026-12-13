@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run paired A/B trials comparing Honey baseline (delusional=off) vs Delusional mode (on) on real agent CLIs."""
+"""Compare Honey direct prompts with and without Delusional guidance. Installed hooks are disabled."""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +12,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 
 REPO = Path(__file__).resolve().parents[2]
 if str(REPO) not in sys.path:
@@ -26,11 +27,12 @@ import suite
 def _build_system_prompt(agent: str, delusional: bool, user_prompt: str) -> str:
     state = {"mode": "direct", "delusional": delusional}
     base = modes.render(agent, state)
-    if not delusional:
-        return base
-    tight = intent.tight_scope(user_prompt)
-    turn_ctx = modes.delusional_turn_context(state, full=True, tight_scope=tight)
-    return base + "\n\n" + turn_ctx
+    # render already supplies the full guidance. Only tight scope adds a turn-specific guardrail.
+    if delusional and intent.tight_scope(user_prompt):
+        base += "\n\n" + modes.delusional_turn_context(state, tight_scope=True)
+    if base.count(modes.DELUSIONAL_GUIDANCE) != int(delusional):
+        raise RuntimeError("rendered guidance does not match the assigned Delusional condition")
+    return base
 
 
 def _run_agent(agent: str, model: str, work: Path, system_prompt: str, user_prompt: str, timeout: int) -> tuple:
@@ -89,12 +91,17 @@ def main(argv=None) -> int:
         print(json.dumps(result, indent=2))
         return 0
 
+    if not 1 <= args.trials <= 20 or args.timeout < 1 or args.workers < 1:
+        parser.error("use 1–20 trials, positive timeout and positive workers")
+    if len(set(args.tasks)) != len(args.tasks):
+        parser.error("specify each task once")
     if not shutil.which(args.agent):
         print(f"error: agent CLI {args.agent!r} not found on PATH", file=sys.stderr)
         return 2
 
     out_dir = Path(args.out) if args.out else Path(tempfile.mkdtemp(prefix="honey-delu-ab-"))
     out_dir.mkdir(parents=True, exist_ok=True)
+    batch = uuid.uuid4().hex
     baseline_rev = _git_baseline()
     model_label = args.model or f"{args.agent}-default"
 
@@ -102,7 +109,7 @@ def main(argv=None) -> int:
         (task_id, trial, delusional)
         for task_id in args.tasks
         for trial in range(1, args.trials + 1)
-        for delusional in (False, True)
+        for delusional in ((False, True) if trial % 2 else (True, False))
     ]
 
     def run_one(job):
@@ -110,23 +117,29 @@ def main(argv=None) -> int:
         spec = suite.TASKS[task_id]
         arm = "on" if delusional else "off"
         run_name = f"{task_id}-{arm}-t{trial}"
+        pair_id = f"{batch}-{task_id}-t{trial}"
         with tempfile.TemporaryDirectory(prefix=f"delu-{run_name}-") as tmp:
             work = Path(tmp) / "work"
-            meta = suite.scaffold(task_id, work)
+            meta = suite.scaffold(task_id, work, seed=pair_id)
             sys_prompt = _build_system_prompt(args.agent, delusional, spec["prompt"])
             try:
-                reply, stderr, rc, elapsed = _run_agent(
+                reply, _, rc, elapsed = _run_agent(
                     args.agent, args.model, work, sys_prompt, spec["prompt"], args.timeout
                 )
             except subprocess.TimeoutExpired:
-                reply, stderr, rc, elapsed = "", "timeout", 124, float(args.timeout)
-            if rc != 0:
-                detail = (stderr or reply or "").strip().splitlines()[-3:]
-                raise RuntimeError(f"[{run_name}] agent exited {rc} ({' | '.join(detail)})")
+                reply, rc, elapsed = "", 124, float(args.timeout)
             graded = suite.grade(task_id, work, meta, reply=reply)
         report = {
             "schema_version": 1,
             "name": run_name,
+            "pair_id": pair_id,
+            "arm": "treatment" if delusional else "control",
+            "intervention": "delusional",
+            "kind": "prompt",
+            "host": args.agent,
+            "runtime": baseline_rev,
+            "budget_seconds": args.timeout,
+            "workers": args.workers,
             "task": task_id,
             "baseline": baseline_rev,
             "model": model_label,
@@ -141,7 +154,7 @@ def main(argv=None) -> int:
         report_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
         passed = sum(1 for c in graded["checks"] if c["status"] == "passed")
         total = len(graded["checks"])
-        print(f"[{run_name}] {passed}/{total} checks · {elapsed:.1f}s · metrics={graded['metrics']}", flush=True)
+        print(f"[{run_name}] exit={rc} · {passed}/{total} checks · {elapsed:.1f}s · metrics={graded['metrics']}", flush=True)
         return task_id, str(report_path)
 
     by_task = {task_id: [] for task_id in args.tasks}

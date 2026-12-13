@@ -66,22 +66,52 @@ def session_key(agent: str, sid: str) -> str:
     return f"{agent}-{safe_id(sid)}"
 
 
-def project_slug(cwd: str) -> str:
-    """owner-repo from the git remote, else the repo/dir basename. One git call, cached by caller."""
-    import hashlib
-    import subprocess
-    cwd = cwd or os.getcwd()
+def _forge_origin(remote: str):
+    """Normalize URL and scp-style transports without carrying credentials into the key."""
+    from urllib.parse import urlsplit
+    if '://' not in remote:
+        match = re.fullmatch(r'((?:[^/@:]+@)?(?:\[[^]]+\]|[^/:]+)):(.+)', remote)
+        if not match or re.match(r'^[A-Za-z]:[\\/]', remote):
+            return None
+        remote = f'ssh://{match[1]}/{match[2]}'
     try:
-        out = subprocess.run(["git", "-C", cwd, "remote", "get-url", "origin"],
-                             capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=2).stdout.strip()
-    except Exception:
-        out = ""
-    if out:
-        m = re.search(r"[:/]([^/:]+)/([^/]+?)(?:\.git)?/?$", out)
-        if m:
-            return re.sub(r"[^A-Za-z0-9_.-]", "", f"{m.group(1)}-{m.group(2)}").lower()
-    base = os.path.basename(os.path.normpath(cwd)) or "root"
-    return "nogit-" + re.sub(r"[^A-Za-z0-9_.-]", "", base).lower()[:40] + "-" + hashlib.sha1(cwd.encode()).hexdigest()[:6]
+        url = urlsplit(remote)
+        host = (url.hostname or '').rstrip('.')
+        port = url.port
+    except ValueError:
+        return None
+    defaults = {'ssh': 22, 'https': 443, 'http': 80, 'git': 9418}
+    namespace = url.path.strip('/').removesuffix('.git')
+    if not host or not namespace or url.scheme not in defaults:
+        return None
+    # Preserve namespace case and custom ports, which may denote different repositories.
+    return (host, None if port == defaults[url.scheme] else port, namespace)
+
+
+def legacy_project(project: str) -> bool:
+    """Every old owner-repo or nogit-name-hash slug contains a dash; new keys never do."""
+    return '-' in project
+
+
+def project_slug(cwd: str) -> str:
+    """Opaque forge identity, or a path-bound key for local-only projects."""
+    import subprocess
+    from honey.hashing import sha256
+    cwd = os.path.realpath(cwd or os.getcwd())
+
+    def git(*args):
+        try:
+            return subprocess.run(['git', '-C', cwd, *args], capture_output=True, check=True,
+                                  text=True, encoding='utf-8', timeout=2).stdout.strip()
+        except (OSError, subprocess.SubprocessError, UnicodeError):
+            return ''
+
+    origin = _forge_origin(git('remote', 'get-url', 'origin'))
+    if origin:
+        return 'git.' + sha256(json.dumps(origin).encode()).hexdigest()[:24]
+    root = os.path.realpath(git('rev-parse', '--show-toplevel') or cwd)
+    base = re.sub(r'[^A-Za-z0-9_.]', '', os.path.basename(root)).lower()[:28] or 'root'
+    return 'local.' + base + '.' + sha256(os.fsencode(root)).hexdigest()[:24]
 
 
 def shell_path(p: str) -> str:

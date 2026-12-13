@@ -9,7 +9,7 @@
       "required": ["op", "target_id", "when", "then", "kind", "scope", "applicability", "severity", "evidence", "counterfactual", "non_obvious", "durable", "material", "enforcer"],
       "properties": {
         "op": {"type": "string", "enum": ["new", "update", "supersede", "noop"]},
-        "target_id": {"type": "string", "maxLength": 12},
+        "target_id": {"type": "string", "maxLength": 14},
         "when": {"type": "string", "maxLength": 140},
         "then": {"type": "string", "maxLength": 220},
         "kind": {"type": "string", "enum": ["preference", "pitfall", "pattern", "tool", "workflow", "environment", "toolkit-misfire", "skill-usage"]},
@@ -23,7 +23,7 @@
           "properties": {"level": {"type": "string", "enum": ["type", "lint", "test", "guard", "prose"]}, "suggestion": {"type": "string", "maxLength": 160}}}]}}}},
     "bullet_labels": {"type": "array", "maxItems": 25, "items": {
       "type": "object", "additionalProperties": false, "required": ["id", "label", "evidence"],
-      "properties": {"id": {"type": "string", "maxLength": 12}, "label": {"type": "string", "enum": ["helpful", "violated", "harmful"]},
+      "properties": {"id": {"type": "string", "maxLength": 14}, "label": {"type": "string", "enum": ["helpful", "violated", "harmful"]},
                      "evidence": {"type": "array", "maxItems": 4, "items": {"type": "string", "maxLength": 6}}}}},
     "skill_feedback": {"type": "array", "maxItems": 8, "items": {
       "type": "object", "additionalProperties": false, "required": ["skill", "outcome", "issue", "evidence"],

@@ -8,7 +8,7 @@ from unittest.mock import patch as mock
 
 from helpers import REPO
 from honey import paths
-from honey.rsi import autonomy, curate, guards, improve, review, store
+from honey.rsi import autonomy, curate, digest, guards, improve, review, store
 
 agent_home = tempfile.mkdtemp()
 os.environ["CLAUDE_CONFIG_DIR"] = agent_home
@@ -74,10 +74,11 @@ for i in (1, 2):
     key = f"claude-violation-{i}"
     cmd = dict(e="tool", cmd="git commit -m fixture", command_kind="shell")
     correction = dict(e="prompt", origin="user", q="Ask first")
-    store.write_jsonl(paths.path("events", "fixture", key + ".jsonl"), [cmd, correction])
+    rows = [dict(e="start", proj="demo"), dict(e="inject", ids=[b["id"]]), cmd, correction]
+    store.write_jsonl(paths.path("events", "fixture", key + ".jsonl"), rows)
+    _, ids, meta = digest.build(key, rows)
     label = dict(id=b["id"], label="violated", evidence=["s1", "s2"])
-    curate.apply_reflection({"bullet_labels": [label]}, key, {"s1": cmd, "s2": correction},
-                            {"agent": "claude", "injected_ids": [b["id"]]})
+    curate.apply_reflection({"bullet_labels": [label]}, key, ids, meta)
 store.write_jsonl(paths.path("events", "fixture", "claude-control.jsonl"), [dict(e="tool", cmd="git status")])
 b = curate.get(b["id"])
 g = {"id": "g-test", "bullet": b["id"], "version": curate.evidence_version(b), "regex": r"^git commit", "unless_prompt": "commit",

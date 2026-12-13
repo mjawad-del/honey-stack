@@ -1,13 +1,14 @@
 """/rsi coach: evidence-only progress map, skill table and suggestions. No LLM; every claim carries n."""
 from __future__ import annotations
 
+from collections import Counter, defaultdict
 import glob
 import json
 import os
 import re
 import time
 
-from honey import paths
+from honey import __version__, paths
 from honey.hashing import sha256
 from honey.rsi import curate, review, signals, store, text
 
@@ -182,7 +183,7 @@ def assess_demand(proposals, *, save=False):
                   and p.get("status") in ("pending", "covered")]
     if not candidates:
         return {}, []
-    digest = sha256()
+    digest = sha256(__version__.encode())
     index = _skill_index(digest=digest)
     eligible, covered = {}, {}
     for pending in candidates:
@@ -215,6 +216,8 @@ def assess_demand(proposals, *, save=False):
 
 
 def _turn(row):
+    if row.get("e") == "prompt" and row.get("runtime"):
+        return row.get("request_task"), row.get("t")
     return row.get("request_task", row.get("task")), row.get("t")
 
 
@@ -222,23 +225,28 @@ def _sessions(days):
     """Monthly fragments share a host-prefixed session key. Clip each event separately."""
     cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
     now = text.now()
-    sessions, modes, prompts = {}, {}, set()
+    sessions, modes, prompts = {}, {}, {}
     for fp in sorted(glob.glob(paths.path("events", "*", "*.jsonl"))):
         key = os.path.basename(fp)[:-6]
         for row in store.read_jsonl(fp):
             if not isinstance(row, dict) or not isinstance(row.get("ts"), str) or row["ts"] > now:
                 continue
             if row.get("e") == "start":
-                modes[key] = bool(row.get("delusional"))
+                modes[key] = row.get("delusional")
             if row["ts"] < cutoff:
                 continue
             if row.get("e") == "prompt" and row.get("origin") == "user":
-                row.setdefault("delusional", modes.get(key, False))
+                if "runtime" not in row:
+                    row.setdefault("delusional", modes.get(key))
                 if row.get("t") is not None:
                     identity = (key, _turn(row))
                     if identity in prompts:
+                        first = prompts[identity]
+                        if any(first.get(k) != row.get(k) for k in
+                               ("q", "task", "delusional", "request_revision", "reply_to", "sig", "feedback_kind")):
+                            first["ambiguous"] = True
                         continue
-                    prompts.add(identity)
+                    prompts[identity] = row
             sessions.setdefault(key, []).append(row)
     return sessions
 
@@ -257,7 +265,7 @@ def _collect_clusters(days: int = 30, *, sessions=None, unobserved=None) -> tupl
         unknown = {_turn(r) for r in rows if r.get("coverage") is False}
         for r in rows:
             turn = _turn(r)
-            if r.get("e") != "prompt" or r.get("origin") != "user" or r.get("xc"):
+            if r.get("e") != "prompt" or r.get("origin") != "user" or r.get("xc") or r.get("ambiguous"):
                 continue
             quote = text.strip_attachments(r.get("q", ""))
             action = _action(quote)
@@ -346,7 +354,8 @@ def report(weeks: int = 4) -> str:
             a, b = _rate(cur, f), _rate(prev, f)
             trend = "" if b is None or a is None else (" ↓ lower" if a < b * 0.7 else " ↑ higher" if a > b * 1.3 else " → flat")
             out.append(f"- {label}: {a} per 10 turns (was {b}){trend}")
-        out.append(f"- tool failures: {_rate(cur, 'tool_fail', 'sessions', 1)} per session; compactions: {_rate(cur, 'compact', 'sessions', 1)} per session")
+        failures = _rate(cur, "eff_failed_calls", "sessions", 1) if cur.get("eff_completed_calls") else "unknown"
+        out.append(f"- observed tool failures: {failures} per session; compactions: {_rate(cur, 'compact', 'sessions', 1)} per session")
         out.append(f"- acceptance ('perfect', 'lgtm'…): {_rate(cur, 'accept')} per 10 turns. Read corrections together with this: fewer corrections and fewer acceptances can mean you stopped bothering.")
     out.append("\n## Tool observations")
     calls, completed = cur.get("eff_tool_calls", 0), cur.get("eff_completed_calls", 0)
@@ -406,7 +415,7 @@ def report(weeks: int = 4) -> str:
         queued.append((proposal, c))
     eligible, covered = assess_demand(proposals, save=True)
     for row in covered:
-        out.append(f"- {row['skill']} covers {row['asks']} saved requests in {row['sessions']} sessions.")
+        out.append(f"- {row['skill']} covers {row['asks']} saved requests in {row['sessions']} sessions. Review routing first.")
     for proposal, c in queued:
         if proposal["id"] in eligible:
             sugg.append(f"You asked for \"{' '.join(sorted(c['kw'])[:6])}\" {c['n']}× across {len(c['sessions'])} sessions with no skill helping → "
@@ -457,11 +466,8 @@ def report(weeks: int = 4) -> str:
         out.append(f"- {host or 'unspecified'} corrections/turns: holdout {h_corr}/{held}, "
                    f"exposed {e_corr}/{exposed}, other {o_corr}/{other}. "
                    "Causal effect inconclusive without matched trials.")
-    delu_turns, plain_turns = cur.get("delusional_turns", 0), cur.get("plain_turns", 0)
-    if delu_turns or plain_turns:
-        d_rate = round(10 * cur.get("delusional_correction", 0) / delu_turns, 2) if delu_turns else None
-        p_rate = round(10 * cur.get("plain_correction", 0) / plain_turns, 2) if plain_turns else None
-        out.append(f"- delusional mode corrections/10 turns: on={d_rate} (n={delu_turns}) vs off={p_rate} (n={plain_turns})")
+    # Old profile counters attributed feedback to the incoming prompt.
+    out.append("- For per-host delivery and answer-linked corrections, run `honey rsi analyze`.")
     last_imp = store.read_json(paths.path("state", "improvement-last.json"), {}) or {}
     imp_err = (last_imp.get("result") or {}).get("error") if isinstance(last_imp.get("result"), dict) else None
     if imp_err:
@@ -477,72 +483,271 @@ def _costs(rows):
     return round(sum(known), 4), len(rows) - len(known)
 
 
+_ON, _OFF = "delusional_on", "delusional_off"
+
+
+def _arm():
+    return dict(sessions=0, turns=0, corrections=0, tight_scope=0, receipt_gaps=0,
+                tool_calls=0, completed_calls=0, tool_fails=0, normalized_failures=0)
+
+
+def _coverage():
+    return dict(linked=0, unsupported=0, missing=0, ambiguous=0)
+
+
+def _host():
+    return {"delivery": dict(full=0, reminder=0, off=0, tight=0, veto=0, unknown=0, ambiguous=0),
+            "runtime": {}, "answers": _coverage(), "tools": _coverage(), "feedback": _coverage(), "receipts": _coverage(),
+            "results": dict(completed=0, failed=0, unknown=0, checks=0, failed_checks=0),
+            "evidence_gaps": dict(failed_check=0, check_without_evidence=0, incomplete_capture=0,
+                                  unrecognized_command=0, no_observed_check=0),
+            _ON: _arm(), _OFF: _arm()}
+
+
+def _rates(arm):
+    for name in ("corrections", "receipt_gaps"):
+        arm[name + "_per_10"] = _rate(arm, name, "turns")
+    arm["tight_scope_pct"] = round(100 * arm["tight_scope"] / arm["turns"], 1) if arm["turns"] else None
+    arm["tool_fail_pct"] = _rate(arm, "normalized_failures", "completed_calls", 100)
+
+
+def _link(row, prompts):
+    key = _turn(row)
+    prompt = prompts.get(key)
+    if not prompt or type(key[1]) is not int or not key[0]:
+        return "missing"
+    rev = prompt.get("request_revision")
+    if prompt.get("ambiguous") or rev is not None and row.get("task_revision") != rev:
+        return "ambiguous"
+    return "unsupported" if row.get("coverage") is False else "linked"
+
+
+def _gap(observed):
+    # Only earlier results in the same request count. Command text is never proof.
+    if observed["failed_checks"]:
+        return "failed_check"
+    if observed["checks"]:
+        return "check_without_evidence"
+    if observed["unknown"] or observed["unsupported"]:
+        return "incomplete_capture"
+    if observed["unrecognized"]:
+        return "unrecognized_command"
+    return "no_observed_check"
+
+
+def _session_modes(rows, host, arms, summary):
+    from honey import intent
+
+    prompts, delivery, answers = {}, defaultdict(set), defaultdict(list)
+    feedback = []
+    previous = None
+    for r in rows:
+        event = r.get("e")
+        if event in ("start", "cmd", "end", "interrupt"):
+            previous = None
+        if event == "stop" and r.get("len"):
+            answers[_turn(r)].append(r)
+        if event == "mode_delivery":
+            delivery[_turn(r)].add((r.get("delivered"), r.get("task_revision")))
+        if event != "prompt":
+            continue
+        q = text.strip_attachments(r.get("q") or "")
+        if not q or r.get("origin") != "user" or signals.origin(q) != "user" or DELEGATED_REQUEST.search(q):
+            summary["noise_prompts"] += 1
+            previous = None
+            continue
+        key = _turn(r)
+        prompts[key] = r
+        if set(r.get("sig") or []) & signals.NEGATIVE or r.get("feedback_kind") in ("behavior", "requirement"):
+            # Earlier clients have no reply field. Require exact consecutive turns
+            # and an unchanged answer task, never search for a nearby match.
+            feedback.append((r, previous))
+        previous = key
+
+    if prompts:
+        summary["real"] += 1
+    buckets, seen = defaultdict(list), set()
+    for key, r in prompts.items():
+        stops = answers[key]
+        status = _link(stops[0], prompts) if len(stops) == 1 else "ambiguous" if stops else "missing"
+        host["answers"][status] += 1
+        version = r.get("runtime")
+        if not isinstance(version, str) or not re.fullmatch(r"[0-9]+(?:\.[0-9]+){0,3}", version):
+            version = "unknown"
+        host["runtime"][version] = host["runtime"].get(version, 0) + 1
+        choices = delivery[key]
+        delivered, rev = next(iter(choices), (None, None))
+        if r.get("ambiguous") or len(choices) > 1 or choices and rev != r.get("request_revision"):
+            delivered = "ambiguous"
+        elif delivered not in ("full", "reminder", "tight", "veto", "off"):
+            delivered = "unknown"
+        host["delivery"][delivered] += 1
+        mode = _ON if delivered in ("full", "reminder") else _OFF if delivered == "off" else None
+        if mode:
+            buckets[key].append(host[mode])
+        elif delivered == "unknown" and not r.get("runtime") and type(r.get("delusional")) is bool:
+            # Preserve the historical descriptive series, never count it as delivery.
+            mode = _ON if r["delusional"] else _OFF
+        if mode:
+            buckets[key].append(arms[mode])
+        for arm in buckets[key]:
+            arm["sessions"] += id(arm) not in seen
+            seen.add(id(arm))
+            arm["turns"] += 1
+            arm["tight_scope"] += bool(intent.tight_scope(r["q"]))
+
+    for r, prior in feedback:
+        turn = r.get("t")
+        reply = r.get("reply_to", turn - 1 if not r.get("runtime") and type(turn) is int else None)
+        if not prior or not reply or not r.get("task"):
+            status = "missing"
+        elif (len(answers[prior]) > 1 or r.get("ambiguous") or prompts[prior].get("ambiguous") or prior != (r["task"], reply)
+              or type(turn) is not int or reply != turn - 1
+              or r.get("reply_revision") != prompts[prior].get("request_revision")):
+            status = "ambiguous"
+        elif not buckets[prior]:
+            status = "unsupported"
+        else:
+            status = "linked"
+            for arm in buckets[prior]:
+                arm["corrections"] += 1
+        host["feedback"][status] += 1
+
+    _session_tools(rows, prompts, host, buckets, summary)
+
+
+def _session_tools(rows, prompts, host, buckets, summary):
+    """Join once by attempt and use the evidence visible at each warning."""
+    observed = defaultdict(Counter)
+    attempts, results, receipts, injected, notifications = {}, set(), set(), set(), set()
+    normalized, conflicts, outcomes = set(), set(), {}
+    for row in rows:
+        if row.get("e") != "tool":
+            continue
+        delta = row.get("metrics") or {}
+        call = row.get("call")
+        if "failed_calls" in delta:
+            normalized.add(_turn(row))
+        if call and delta.get("completed_calls"):
+            result = delta.get("failed_calls")
+            if outcomes.setdefault(call, result) != result:
+                conflicts.add(call)
+    for r in rows:
+        event, key = r.get("e"), _turn(r)
+        if event not in ("tool", "tool_fail", "receipt_gap", "inject"):
+            continue
+        status = _link(r, prompts)
+        # Old, taskless logs can still feed the legacy descriptive series.
+        legacy = not key[0] and key in prompts and not prompts[key].get("runtime") and not r.get("runtime")
+        linked = buckets[key] if status == "linked" or legacy else ()
+        if event == "inject":
+            if status == "linked" and r.get("hook") == "UserPromptSubmit" and key not in injected:
+                injected.add(key)
+                summary["jit_rule_injections"] += 1
+            continue
+        if event == "receipt_gap":
+            if key in receipts:
+                continue
+            receipts.add(key)
+            host["receipts"][status] += 1
+            for arm in linked:
+                arm["receipt_gaps"] += 1
+            if status == "linked" and r.get("kind") == "evidence":
+                host["evidence_gaps"][_gap(observed[key])] += 1
+            continue
+        call = r.get("call")
+        if call in conflicts:
+            if call not in results:
+                host["tools"]["ambiguous"] += 1
+                host["results"]["unknown"] += 1
+                results.add(call)
+            observed[key]["unsupported"] += 1
+            continue
+        if event == "tool_fail":
+            # Only the legacy series uses notifications in lieu of result metrics.
+            notification = call or (key, r.get("tool"), r.get("ts"))
+            if (linked and not r.get("runtime") and key not in normalized
+                    and call not in outcomes and notification not in notifications):
+                notifications.add(notification)
+                for arm in linked:
+                    arm["tool_fails"] += 1
+            continue
+        delta = r.get("metrics") or {}
+        calls = delta.get("tool_calls", 0 if "completed_calls" in delta else 1)
+        completed = delta.get("completed_calls", 0)
+        if call:
+            if call in attempts:
+                key, status, linked = attempts[call]
+                calls = 0
+            elif calls:
+                attempts[call] = (key, status, linked)
+            if call in results:
+                continue
+            if completed:
+                results.add(call)
+        if not calls and not (call and call in attempts):
+            # A completion outside its attempt window has no safe denominator.
+            host["tools"]["missing"] += completed
+            continue
+        host["tools"][status] += calls
+        failed = delta.get("failed_calls", 0)
+        checks = delta.get("check_calls", 0)
+        failed_checks = delta.get("failed_checks", int(bool(checks and failed and completed == 1)))
+        counters_for_result = [host["results"]]
+        if status == "linked":
+            counters_for_result.append(observed[key])
+        for counters in counters_for_result:
+            for field, value in (("completed", completed), ("failed", failed), ("unknown", calls - completed),
+                                 ("checks", checks), ("failed_checks", failed_checks)):
+                counters[field] += value
+        observed[key]["unsupported"] += status != "linked"
+        # Older adapters retained a truncated command. A line break suffices
+        # to show the classifier rejected it, never that a test ran.
+        multiline = (not r.get("runtime") and r.get("command_kind") == "shell"
+                     and "\n" in (r.get("cmd") or "") and not checks)
+        observed[key]["unrecognized"] += delta.get("unrecognized_commands", int(multiline))
+        for arm in linked:
+            arm["tool_calls"] += calls
+            arm["completed_calls"] += completed
+            arm["tool_fails"] += failed
+            arm["normalized_failures"] += failed
+
+
+def _mode_analysis(sessions):
+    summary = dict(total=len(sessions), real=0, noise_prompts=0, jit_rule_injections=0)
+    arms = {_ON: _arm(), _OFF: _arm()}
+    hosts = {}
+    for key, rows in sessions.items():
+        agent = key.split("-", 1)[0]
+        if agent not in ("codex", "claude"):
+            agent = "unknown"
+        if agent not in hosts:
+            hosts[agent] = _host()
+        _session_modes(rows, hosts[agent], arms, summary)
+    summary["filtered_noise"] = len(sessions) - summary["real"]
+    for arm in arms.values():
+        _rates(arm)
+    for name, host in hosts.items():
+        for mode in (_ON, _OFF):
+            _rates(host[mode])
+        ready = (name != "unknown" and len(host["runtime"]) == 1 and "unknown" not in host["runtime"]
+                 and all(host[m]["turns"] >= 30 and host[m]["sessions"] >= 15 for m in arms)
+                 and not any(host["delivery"][k] for k in ("unknown", "ambiguous"))
+                 and not any(host[group][k] for group in ("answers", "feedback", "tools", "receipts")
+                             for k in ("missing", "ambiguous", "unsupported"))
+                 and not host["results"]["unknown"])
+        host["verdict"] = "comparable" if ready else "inconclusive"
+    verdict = ("comparable" if hosts and all(h["verdict"] == "comparable" for h in hosts.values())
+               else "inconclusive (need complete coverage and >=15 sessions & >=30 turns per arm per host)")
+    return summary, {"verdict": verdict, "by_host": hosts,
+                     "basis": "Top-level arms include legacy settings. Host arms require observed delivery.", **arms}
+
+
 def analyze(days: int = 30) -> dict:
     """Noise-filtered session, Delusional-mode, rule-effectiveness, and RSI pipeline diagnostic report."""
-    from honey import intent
     cutoff = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - days * 86400))
-    sessions_total = sessions_real = sessions_noise = 0
-    noise_prompts = 0
-    arms = {
-        "delusional_on": {"sessions": 0, "turns": 0, "corrections": 0, "tight_scope": 0, "receipt_gaps": 0, "tool_calls": 0, "tool_fails": 0},
-        "delusional_off": {"sessions": 0, "turns": 0, "corrections": 0, "tight_scope": 0, "receipt_gaps": 0, "tool_calls": 0, "tool_fails": 0},
-    }
-    jit_hits = 0
     sessions = _sessions(days)
-    for rows in sessions.values():
-        sessions_total += 1
-        # A session may use both modes. Attribute tool/check events to the turn
-        # where they occurred, never to a mutable session setting read today.
-        seen_arms = set()
-        turns = {}
-        for r in rows:
-            if r.get("e") != "prompt":
-                continue
-            q = text.strip_attachments(r.get("q") or "")
-            if not q or r.get("origin") != "user" or signals.origin(q) != "user" or DELEGATED_REQUEST.search(q):
-                noise_prompts += 1
-                continue
-            mode = "delusional_on" if r.get("delusional") else "delusional_off"
-            seen_arms.add(mode)
-            turns[_turn(r)] = mode
-            arm = arms[mode]
-            arm["turns"] += 1
-            if set(r.get("sig") or []) & signals.NEGATIVE or r.get("feedback_kind") in ("behavior", "requirement"):
-                arm["corrections"] += 1
-            if intent.tight_scope(q):
-                arm["tight_scope"] += 1
-        if not seen_arms:
-            sessions_noise += 1
-            continue
-        sessions_real += 1
-        for mode in seen_arms:
-            arms[mode]["sessions"] += 1
-        for r in rows:
-            mode = turns.get(_turn(r))
-            if mode is None:
-                continue
-            arm = arms[mode]
-            e = r.get("e")
-            if e == "receipt_gap":
-                arm["receipt_gaps"] += 1
-            elif e == "tool":
-                arm["tool_calls"] += (r.get("metrics") or {}).get("tool_calls", 1)
-            elif e == "tool_fail":
-                arm["tool_fails"] += 1
-            elif e == "inject" and r.get("hook") == "UserPromptSubmit":
-                jit_hits += 1
-    for a in arms.values():
-        t = a["turns"] or 1
-        a["corrections_per_10"] = round(10 * a["corrections"] / t, 2) if a["turns"] else None
-        a["receipt_gaps_per_10"] = round(10 * a["receipt_gaps"] / t, 2) if a["turns"] else None
-        a["tight_scope_pct"] = round(100 * a["tight_scope"] / t, 1) if a["turns"] else None
-        a["tool_fail_pct"] = round(100 * a["tool_fails"] / max(a["tool_calls"], 1), 2) if a["tool_calls"] else None
-    both_ready = (arms["delusional_on"]["turns"] >= 30 and arms["delusional_off"]["turns"] >= 30
-                  and arms["delusional_on"]["sessions"] >= 15 and arms["delusional_off"]["sessions"] >= 15)
-    delu_verdict = ("comparable" if both_ready else
-                    f"inconclusive (need >=15 sessions & >=30 turns in both arms; "
-                    f"on={arms['delusional_on']['sessions']}s/{arms['delusional_on']['turns']}t, "
-                    f"off={arms['delusional_off']['sessions']}s/{arms['delusional_off']['turns']}t)")
+    summary, modes = _mode_analysis(sessions)
     led = curate.load()
     active_rules = [b for b in led if b.get("status") == "active"]
     rules_summary = []
@@ -572,9 +777,8 @@ def analyze(days: int = 30) -> dict:
     cost_usd, unknown = _costs(costs)
     return {
         "days": days,
-        "sessions": {"total": sessions_total, "real": sessions_real, "filtered_noise": sessions_noise,
-                     "noise_prompts": noise_prompts, "jit_rule_injections": jit_hits},
-        "delusional": {"verdict": delu_verdict, **arms},
+        "sessions": summary,
+        "delusional": modes,
         "rules": {"active": len(active_rules), "total": len(led), "top": rules_summary[:10]},
         "covered_skills": covered,
         "unobserved_skills": [{"skill": name, "asks": m["n"], "sessions": len(m["sessions"])}
@@ -596,13 +800,27 @@ def format_analysis(data: dict) -> str:
         f"\n## Sessions & Signal",
         f"- real user sessions: {s['real']} of {s['total']} ({s['filtered_noise']} host/background noise sessions filtered; {s['noise_prompts']} noise prompts ignored)",
         f"- JIT rule injections (UserPromptSubmit): {s['jit_rule_injections']}",
-        f"\n## Delusional Mode Impact ({d['verdict']})",
-        "| arm | sessions | turns | corrections/10 | tight-scope % | receipt-gaps/10 | tool-fail % |",
-        "|---|---|---|---|---|---|---|",
+        "\n## Observation coverage by host",
+        "Delivery records guidance emitted by Honey. Legacy settings do not establish delivery. "
+        "Failures use completed attempts only. Evidence warnings use earlier checks on the same request.",
     ]
-    for label, key in (("Delusional ON", "delusional_on"), ("Delusional OFF", "delusional_off")):
-        a = d[key]
-        lines.append(f"| {label} | {a['sessions']} | {a['turns']} | {a['corrections_per_10']} | {a['tight_scope_pct']} | {a['receipt_gaps_per_10']} | {a['tool_fail_pct']} |")
+    for name, host in sorted(d.get("by_host", {}).items()):
+        lines.append(f"\n### {name}")
+        for group in ("runtime", "delivery", "answers", "feedback", "tools", "results", "receipts", "evidence_gaps"):
+            values = ", ".join(f"{k}={v}" for k, v in host[group].items())
+            lines.append(f"- {group.replace('_', ' ')}: {values or 'unknown'}")
+    lines.append(f"\n## Delusional Mode Impact ({d['verdict']})")
+    for name, host in sorted(d.get("by_host", {}).items()):
+        lines.extend([
+            f"\n### {name} · observed delivery ({host['verdict']})",
+            "| arm | sessions | turns | corrections/10 | tight-scope % | receipt-gaps/10 | tool-fail % |",
+            "|---|---|---|---|---|---|---|",
+        ])
+        for label, key in (("ON", _ON), ("OFF", _OFF)):
+            arm = host[key]
+            values = [arm[k] for k in ("sessions", "turns", "corrections_per_10", "tight_scope_pct",
+                                       "receipt_gaps_per_10", "tool_fail_pct")]
+            lines.append(f"| {label} | " + " | ".join("unknown" if v is None else str(v) for v in values) + " |")
     lines.append(f"\n## Active Rules ({data['rules']['active']} active / {data['rules']['total']} total)")
     if data["rules"]["top"]:
         lines.append("| id | mode | inj | rel | help | viol | when |")
@@ -614,7 +832,7 @@ def format_analysis(data: dict) -> str:
     if data.get("covered_skills"):
         lines.append("\n## Saved Requests Covered by Existing Skills")
         for m in data["covered_skills"]:
-            lines.append(f"- {m['skill']} covers {m['asks']} asks across {m['sessions']} sessions.")
+            lines.append(f"- {m['skill']} covers {m['asks']} asks across {m['sessions']} sessions. Review routing first.")
     if data["missed_skills"]:
         lines.append("\n## Missed Existing Skill Triggers")
         for m in data["missed_skills"]:

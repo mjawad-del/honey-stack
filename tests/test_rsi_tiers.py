@@ -60,9 +60,10 @@ curate.save([b3])
 for sid, cmd in (("g1", "git commit -m wip"), ("g2", "ls -la"), ("g2", "npm test")):
     hook("claude", {"session_id": sid, "cwd": "/tmp", "hook_event_name": "PostToolUse", "tool_name": "Bash", "tool_input": {"command": cmd}})
 violation = next(r for r in digest.load_events("claude-g1") if r.get("cmd"))
+rows = [dict(e="inject", ids=[b3["id"]]), violation, dict(e="prompt", origin="user", q="No commit")]
+_, ids, meta = digest.build("claude-g1", rows)
 curate.apply_reflection({"bullet_labels": [{"id": b3["id"], "label": "violated", "evidence": ["s1", "s2"]}]},
-                        "claude-g1", {"s1": violation, "s2": {"e": "prompt", "origin": "user", "q": "No commit"}},
-                        {"agent": "claude", "injected_ids": [b3["id"]]})
+                        "claude-g1", ids, meta)
 fake({"enforceable": True, "regex": r"^\s*git\s+commit\b", "unless_prompt": r"\bcommit\b", "message": "commit only when the user asked", "action": "block"})
 gp = guards.propose_all()
 assert gp and gp[0]["type"] == "guard", gp

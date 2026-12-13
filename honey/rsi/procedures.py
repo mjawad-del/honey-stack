@@ -16,6 +16,7 @@ from honey.rsi import revisions, text
 CHANGES = ('fix-implementation', 'fix-test', 'restore-dependency', 'update-configuration', 'refresh-fixtures')
 FOLLOWUPS = ('reopened', 'corrected', 'reverted')
 COMMAND_LIMIT = 600
+ADVICE_TTL = 90 * 86400
 CONFIG = ('package.json', 'package-lock.json', 'pnpm-lock.yaml', 'yarn.lock', 'bun.lock', 'pyproject.toml',
           'requirements.txt', 'uv.lock', 'pytest.ini', 'setup.cfg', 'tox.ini', 'Makefile', 'Cargo.toml', 'go.mod')
 # Only explicit test selectors and a bounded job count are allowed on the repository runner.
@@ -146,8 +147,28 @@ def _context(cwd, run, item, command):
         return ''
     # Specifically scoped steps can share a procedure. Generic steps also need the same subject.
     subject = sorted(text.stem_tokens(run['goal'])) if '.' in item['writes'] + item['inputs'] else []
-    return _hash(run['agent'], item['id'], version, item['writes'], item['inputs'], item['outputs'],
+    # A pre-quality procedure cannot establish that its test actually ran.
+    return _hash('procedure-v2', run['agent'], item['id'], version, item['writes'], item['inputs'], item['outputs'],
                  item['needs'], item['checks'], subject, run['constraints'], run['exclusions'], sources)
+
+
+def _current_recovery(row):
+    # Old journals cannot distinguish the run that repaired a failure from a later clean pass.
+    source = row.get('recovery_source')
+    return bool(source and source.get('run_id') and 0 <= time.time() - source['at'] <= ADVICE_TTL)
+
+
+def expire_recoveries(run):
+    """A blocked step may still have a cached tip after a restart or upgrade."""
+    current = {row['id']: row for row in run['lessons']
+               if row['state'] == 'active' and _current_recovery(row)}
+    for item in run['steps']:
+        tip = item.get('recovery')
+        if tip:
+            row = current.get(tip['lesson'])
+            if (not row or row['step'] != item['id'] or row['command'] != tip['command']
+                    or row.get('reported_change') != tip['reported_change']):
+                item.pop('recovery')
 
 
 def suggestions(run, item, cwd):
@@ -157,10 +178,12 @@ def suggestions(run, item, cwd):
     for row in reversed(run['lessons']):
         if (row['state'] != 'active' or row['step'] != item['id'] or row['agent'] != run['agent']
                 or row['check'] not in item['checks'] or row['check'] in item['results']
-                or row['check'] in chosen or time.time() - row['last'] > 90 * 86400):
+                or row['check'] in chosen or not 0 <= time.time() - row['last'] <= ADVICE_TTL):
             continue
         if row['context'] and row['context'] == _context(cwd, run, item, row['command']):
-            chosen[row['check']] = {k: row[k] for k in ('id', 'command', 'check', 'successes', 'recoveries')}
+            suggestion = {k: row[k] for k in ('id', 'command', 'check', 'successes')}
+            suggestion['recoveries'] = row['recoveries'] if _current_recovery(row) else 0
+            chosen[row['check']] = suggestion
     return list(chosen.values())
 
 
@@ -177,7 +200,7 @@ def advise(run, item, cwd, *, claim=False):
 
 
 def observe(run, item, proof, failed, cwd):
-    if run['learning'] != 'advisory' or not proof.get('command'):
+    if run['learning'] != 'advisory' or not proof.get('command') or proof.get('learnable') is False:
         return
     proof['context'] = _context(cwd, run, item, proof['command'])
     for lesson in run['lessons']:
@@ -186,7 +209,8 @@ def observe(run, item, proof, failed, cwd):
             lesson['used'] += 1
             if failed:
                 lesson['failures'] += 1
-                if (lesson.get('reported_change') and lesson.get('failure_signature') == proof.get('failure_signature')
+                if (_current_recovery(lesson) and lesson.get('reported_change')
+                        and lesson.get('failure_signature') == proof.get('failure_signature')
                         and not item.get('recovery_shown') and lesson['state'] == 'active'):
                     item['recovery_shown'] = True
                     item['recovery'] = dict(lesson=lesson['id'], reported_change=lesson['reported_change'],
@@ -197,7 +221,7 @@ def observe(run, item, proof, failed, cwd):
 
 def _remember(run, item, proof):
     context = proof.get('context')
-    if not context:
+    if not context or proof.get('learnable') is False:
         return
     key = 'p-' + _hash(context, proof['check'], proof['command'])[:16]
     rows = run['lessons']
@@ -211,10 +235,13 @@ def _remember(run, item, proof):
         row['last'] = int(time.time())
         row['successes'] += 1
         failure = item.get('failure') or {}
-        if (failure.get('check') == proof['check'] and failure.get('exit_code') != 0
+        if (failure.get('learnable') is not False and failure.get('check') == proof['check']
+                and failure.get('exit_code') != 0
                 and failure.get('command_sha') == proof.get('command_sha')
                 and failure.get('snapshot') != proof['snapshot'] and failure.get('failure_signature')):
-            row['recoveries'] += 1
+            # Only the latest matching repair has attributable evidence.
+            row['recovery_source'] = dict(run_id=run['run_id'], at=row['last'])
+            row['recoveries'] = 1
             row['failure_signature'] = failure['failure_signature']
             row.pop('reported_change', None)
             if item.get('reported_change'):
@@ -231,7 +258,7 @@ def finish(run):
             for proof in item['results'].values():
                 _remember(run, item, proof)
         run['lessons'] = sorted(run['lessons'], key=lambda x: x['last'])[-80:]
-    retries = sum(max(0, s['attempt'] - 1) for s in run['steps'])
+    retries = sum(max(0, item['attempt'] - item.get('refreshes', 0) - 1) for item in run['steps'])
     outcome = dict(agent=run['agent'], run_id=run['run_id'], workflow=run['workflow'],
                    first_pass=retries == 0, rework=retries,
                    workers=run['peak_workers'], duration_s=max(0, int(time.time()) - run['created']),
@@ -239,11 +266,18 @@ def finish(run):
     run['history'] = (run['history'] + [outcome])[-60:]
 
 
-def _retire(run, row):
-    row['state'] = 'retired'
+def _withdraw_recovery(run, row):
+    for field in ('recovery_source', 'reported_change', 'failure_signature'):
+        row.pop(field, None)
+    row['recoveries'] = 0
     for item in run['steps']:
         if (item.get('recovery') or {}).get('lesson') == row['id']:
             item.pop('recovery')
+
+
+def _retire(run, row):
+    row['state'] = 'retired'
+    _withdraw_recovery(run, row)
 
 
 def feedback(run, args):
@@ -257,6 +291,8 @@ def feedback(run, args):
         for row in run['lessons']:
             if row['source']['run_id'] == args.run_id:
                 _retire(run, row)
+            elif (row.get('recovery_source') or {}).get('run_id') == args.run_id:
+                _withdraw_recovery(run, row)
         return
     row = next((r for r in run['lessons'] if r['id'] == args.lesson), None)
     if not row:

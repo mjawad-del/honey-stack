@@ -32,7 +32,7 @@ class Reporting(unittest.TestCase):
         on, off = [data["delusional"][key] for key in ("delusional_on", "delusional_off")]
         for arm in (on, off):
             self.assertEqual((arm["turns"], arm["sessions"]), (1, 1))
-        self.assertEqual((on["tool_calls"], on["tool_fails"], on["corrections"]), (3, 1, 1))
+        self.assertEqual((on["tool_calls"], on["tool_fails"], on["corrections"]), (3, 1, 0))
         self.assertEqual((off["tool_calls"], off["receipt_gaps"], off["corrections"]), (0, 1, 0))
         self.assertIn("inconclusive", data["delusional"]["verdict"])
 

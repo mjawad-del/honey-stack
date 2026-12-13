@@ -154,12 +154,11 @@ def user_prompt(ctx) -> dict:
         ctx.state["sys_prompts"] = ctx.state.get("sys_prompts", 0) + 1
         ctx.dirty = True
         return {}  # harness-injected text is never treated as the user talking
-    unfinished_once = ctx.state.pop("delusional_once", None)
-    finished_once = ctx.state.pop("delusional_once_finished", None)
-    was_auto_turn = ctx.state.pop("delusional_auto_turn", False)
-    expired_once = unfinished_once or finished_once
-    if expired_once:
-        ctx.dirty = True
+    finished = ctx.state.pop("delusional_once_finished", None)
+    expired_once = ctx.state.get("delusional_once") or finished
+    was_auto_turn = ctx.state.get("delusional_auto_turn") or finished == "auto"
+    modes.end_delusional_turn(ctx.state)
+    ctx.dirty = True
     m = _RSI_CMD.match(prompt.strip())
     if m:
         ctx.state["rsi_off"] = m.group(1).lower() == "off"
@@ -172,9 +171,8 @@ def user_prompt(ctx) -> dict:
         ctx.dirty = True
         observe.record(ctx, "cmd", cmd="honey " + " ".join(args))
         return hookio.context("UserPromptSubmit", modes.apply_command(ctx.state, args))
-    command = modes.DELUSIONAL_COMMAND.fullmatch(prompt)
-    if command:
-        action = command.group(1).lower()
+    action = modes.delusional_command(prompt)
+    if action:
         if action == "off":
             ctx.state["delusional"] = False
             ctx.state["delusional_auto"] = False
@@ -204,26 +202,10 @@ def user_prompt(ctx) -> dict:
     if ctx.state.get("off"):
         return {}
     typo = modes.DELUSIONAL_TYPO.fullmatch(prompt)
-    once = modes.DELUSIONAL_ONCE.match(prompt)
-    tight = org == "user" and intent.tight_scope(prompt)
-    just_activated = False
-    auto_triggered = False
-    if once:
-        ctx.state["delusional_once"] = True
-        prompt = prompt[once.end():]
-    elif not typo and modes.requests_delusional(prompt):
-        just_activated = not ctx.state.get("delusional")
-        ctx.state["delusional"] = True
-        ctx.state["delusional_auto"] = False
-    elif not typo and not ctx.state.get("delusional") and ctx.state.get("delusional_auto") and org == "user" and modes.requests_auto_delusional(prompt, tight_scope=tight):
-        ctx.state["delusional_once"] = True
-        ctx.state["delusional_auto_turn"] = True
-        auto_triggered = True
     _settle(ctx, final=True)  # a turn whose Stop never fired
+    prompt = modes.begin_delusional_turn(ctx.state, prompt, auto_allowed=org == "user")
     ctx.state["turn"] = ctx.state.get("turn", 0) + 1
     ctx.state["edited"] = ctx.state["nagged"] = False
-    ctx.state["delusional_turn"] = False
-    ctx.dirty = True
     ctx.state["last_prompt"] = text.redact(prompt, 300)
     sig = signals.classify(prompt) if org == "user" else []
     previous_task = (ctx.state.get("task") or {}).get("id")
@@ -232,19 +214,14 @@ def user_prompt(ctx) -> dict:
     if not resumed:
         tasks.advance(ctx, prompt)
     observe.user_prompt(ctx, prompt, sig, previous_task=previous_task)
-    current_task_id = (ctx.state.get("task") or {}).get("id")
-    if ctx.state.get("delusional_baseline_task") != current_task_id:
-        ctx.state["delusional_baseline"] = False
-        ctx.state["delusional_baseline_task"] = current_task_id
     observe.user_skill_mentions(ctx, prompt)
     out = []
-    if ctx.state.get("delusional") or once or auto_triggered:
-        full_delu = bool(once or auto_triggered or just_activated or not ctx.state.get("delusional_guided"))
-        if ctx.state.get("delusional") and full_delu and not tight:
+    delivery = ctx.state["delusional_delivery"]
+    if delivery != "off":
+        full = delivery == "full"
+        if ctx.state.get("delusional") and full:
             ctx.state["delusional_guided"] = True
-        if not tight:
-            ctx.state["delusional_turn"] = True
-        out.append(modes.delusional_turn_context(ctx.state, full=full_delu, tight_scope=tight))
+        out.append(modes.delusional_turn_context(ctx.state, full=full))
     if recovered:
         out.append(recovered)
     if expired_once and not out:
@@ -279,6 +256,7 @@ def user_prompt(ctx) -> dict:
         rules = _matching_rules(ctx, prompt)
         if rules:
             out.append(rules)
+    observe.mode_delivery(ctx, delivery)
     return hookio.context("UserPromptSubmit", "\n".join(out)) if out else {}
 
 
@@ -343,12 +321,20 @@ def pre_tool(ctx) -> dict:
     event = tool_events.normalize(ctx.payload)
     if not ctx.sub:
         tasks.start_tool(ctx, event)
+        if ctx.state.get("delusional_turn") and event["kind"] == "shell" and modes.is_baseline_command(event["command"]):
+            from honey import receipt
+            start = ctx.state.get("tool_starts", {}).get(event.get("call_id"))
+            if start:
+                start.setdefault("turn", ctx.state.get("turn"))
+            receipt.record_measurement(ctx.state, event["command"], None, success=False)
     if event['kind'] != 'shell':
         return {}
     cmd = event['command']
     from honey import guard
     reason, sev = guard.check(cmd, event.get('cwd') or ctx.payload.get('cwd'))
     if not reason:
+        if ctx.state.get("holdout") or ctx.state.get("rsi_off") or ctx.state.get("off"):
+            return {}
         from honey.rsi import guards as learned
         msg, action = learned.check(cmd if isinstance(cmd, str) else str(cmd), ctx.state.get("last_prompt", ""),
                                     agent=ctx.agent, project=ctx.state.get("project", ""))
@@ -372,7 +358,16 @@ def pre_tool(ctx) -> dict:
 
 
 def _record_tool(ctx, event) -> None:
+    task = ctx.state.get("task") or {}
+    duplicate = event.get("call_id") in task.get("seen_calls", ()) if "measurement" in event else False
     tasks.record_tool(ctx, event)
+    if "measurement" in event and not duplicate and ctx.state.get("delusional_turn"):
+        from honey import receipt
+        # Only a new, accepted local result may count. Ignore duplicates and obsolete attempts.
+        calls = task.get("calls")
+        if calls and calls[-1]["id"] == event.get("call_id"):
+            receipt.record_measurement(ctx.state, event["command"], event["measurement"],
+                                       success=calls[-1]["success"] and event["completed"] and not event["failed"])
     observe.tool_used(ctx, ctx.payload, event)
 
 
@@ -386,7 +381,7 @@ def post_tool(ctx) -> dict:
     event = tool_events.normalize(ctx.payload)
     start = ctx.state.get('tool_starts', {}).get(event.get('call_id'))
     if start:
-        event['task_id'] = start['task']
+        event.update(task_id=start['task'], **{k: start[k] for k in ('turn', 'task_revision') if k in start})
     tool = event['tool']
     ti = ctx.payload.get("tool_input") or {}
     is_patch = "*** Begin Patch" in (event.get('command') or '')[:200000]
@@ -405,19 +400,22 @@ def post_tool(ctx) -> dict:
             out = hookio.context("PostToolUse", reason)
     if not ctx.sub:
         _init_state(ctx)
-        if not ctx.state.get("edited") and event.get("kind") == "shell":
-            cmd = event.get("command") or ""
-            if tasks.command_kind(cmd) == "check" or modes.is_baseline_command(cmd):
-                ctx.state["delusional_baseline"] = True
-                ctx.state["delusional_baseline_task"] = (ctx.state.get("task") or {}).get("id")
         _settle(ctx)
+        if ctx.state.get("delusional_turn") and event["kind"] == "shell" and modes.is_baseline_command(event["command"]):
+            from honey import receipt
+            result = next((ctx.payload[k] for k in ("tool_response", "tool_result", "result") if k in ctx.payload), None)
+            # Capture only the sanitized sample before a deferred exit loses access to stdout.
+            if not start or start.get("turn") == ctx.state.get("turn"):
+                event["measurement"] = receipt.measurement(event["command"], result)
+            receipt.record_measurement(ctx.state, event["command"], None, success=False)
         if codex_outcomes.defer(ctx, event):
             # A post-only event still starts a pending attempt. Metrics wait for the actual result.
             tasks.record_tool(ctx, event)
         else:
             _record_tool(ctx, event)
         ctx.dirty = True
-        if tool == "Skill" and isinstance(ti, dict) and not out:
+        if (tool == "Skill" and isinstance(ti, dict) and not out and not ctx.state.get("holdout")
+                and not ctx.state.get("rsi_off") and not ctx.state.get("off")):
             from honey.rsi import curate
             notes = curate.skill_notes(ti.get("skill", ""))
             if notes:
@@ -430,8 +428,8 @@ def stop(ctx) -> dict:
     from honey import receipt
     from honey.rsi import signals
     _init_state(ctx)
-    if ctx.state.pop("delusional_once", None):
-        ctx.state["delusional_once_finished"] = True
+    if ctx.state.get("delusional_once"):
+        ctx.state["delusional_once_finished"] = "auto" if ctx.state.get("delusional_auto_turn") else "once"
     _settle(ctx, final=True)
     msg = ctx.payload.get("last_assistant_message") or ""
     st = signals.classify_stop(msg)
@@ -441,7 +439,7 @@ def stop(ctx) -> dict:
                    edited=ctx.state.get("edited") or None)
     intent.on_stop(ctx, msg)
     gap = receipt.check(ctx.payload, ctx.state)
-    ctx.state["delusional_turn"] = False
+    modes.end_delusional_turn(ctx.state)
     if gap:
         observe.record(ctx, "receipt_gap", kind=gap[0], reason=gap[1][:200])
         if gap[0] == "evidence":
@@ -477,9 +475,11 @@ def passive(ctx) -> dict:
             event = tool_events.normalize(ctx.payload)
             start = ctx.state.get('tool_starts', {}).get(event.get('call_id'))
             if start:
-                event['task_id'] = start['task']
-            tasks.record_tool(ctx, event)
-            observe.tool_used(ctx, ctx.payload, event)
+                event.update(task_id=start['task'], **{k: start[k] for k in ('turn', 'task_revision') if k in start})
+            if event["kind"] == "shell" and ctx.state.get("delusional_turn"):
+                from honey import receipt
+                receipt.record_measurement(ctx.state, event["command"], None, success=False)
+            _record_tool(ctx, event)
             extra = {"tool": ctx.payload.get("tool_name"), "err": text.redact(str(ctx.payload.get("error", "")), 160)}
         elif ctx.event in ("PostCompact", "PreCompact"):
             extra = {"trigger": ctx.payload.get("trigger")}

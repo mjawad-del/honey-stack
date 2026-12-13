@@ -1,11 +1,12 @@
 """Validation for nested journal data. A malformed record must not become worker guidance."""
 from __future__ import annotations
 
-from honey.runbook import _hex, _items, bounded, identifier
+from honey import check_quality
+from honey.runbook import MAX_STEPS, _hex, _items, bounded, identifier
 
 _OBSERVATIONS = {'failed', 'verified', 'discarded', 'inspected'}
 _EVENTS = _OBSERVATIONS | {'started', 'claim', 'dispatch', 'renew', 'fail', 'retry', 'checking', 'publishing',
-                           'pause', 'resume', 'cancel', 'finished', 'feedback', 'forget'}
+                           'pause', 'resume', 'cancel', 'amended', 'reconciled', 'finished', 'feedback', 'forget'}
 
 
 def _shape(value, required, optional=()):
@@ -27,8 +28,38 @@ def coverage(item):
     return 'workspace' if '.' in item['writes'] + item['inputs'] else 'scoped'
 
 
+MAX_REFRESHES = MAX_STEPS + 2
+
+
+def refresh_limit(run):
+    # Allow a dependency chain to invalidate all predecessors, plus one full
+    # resume. Small runs get room for several independent input changes.
+    size = len(run['steps'])
+    return max(8, size * (size + 1) // 2)
+
+
+def attempts(item, limit):
+    total = bounded(item.get('attempt'), 0, limit + MAX_REFRESHES)
+    refreshes = bounded(item.get('refreshes', 0), 0, min(MAX_REFRESHES, max(0, total - 1)))
+    failed = bounded(item.get('failures', 0), 0, limit)
+    abandoned = bounded(item.get('abandoned', 0), 0, limit)
+    if total - refreshes > limit or failed + abandoned > min(total, limit):
+        raise ValueError('inconsistent attempt counters')
+    # Stale evidence reserves its input fingerprint until the next claim.
+    inputs = item.get('refresh_inputs', [])
+    pending = total > 0 and item.get('state') == 'stale'
+    if (not isinstance(inputs, list) or not refreshes <= len(inputs) <= refreshes + int(pending)
+            or any(value is not None and not _hex(value) for value in inputs)):
+        raise ValueError('invalid refresh history')
+    claimed = [value for value in inputs[:refreshes] if value is not None]
+    if len(claimed) != len(set(claimed)):
+        raise ValueError('duplicate refresh input')
+
+
 def transitions(run):
     from honey import scheduler
+    if sum(s.get('refreshes', 0) for s in run['steps']) > refresh_limit(run):
+        raise ValueError('run refresh budget exceeded')
     steps = {s['id']: s for s in run['steps']}
     active = [s for s in run['steps'] if s['state'] in scheduler.OWNED]
     if (len(active) > run['peak_workers'] or (active and run['state'] != 'active')
@@ -102,7 +133,13 @@ def learning(run):
     for row in run['lessons']:
         counts = ('shown', 'used', 'successes', 'recoveries', 'failures', 'helpful', 'last')
         _shape(row, ('id', 'agent', 'step', 'skill', 'check', 'command', 'state', 'context', 'source', *counts),
-               ('failure_signature', 'reported_change', 'credited_run'))
+               ('failure_signature', 'reported_change', 'credited_run', 'recovery_source'))
+        if 'recovery_source' in row:
+            recovery = row['recovery_source']
+            _shape(recovery, ('run_id', 'at'))
+            if not _hex(recovery['run_id'], 32):
+                raise ValueError('invalid recovery source')
+            bounded(recovery['at'], 0, 10**12)
         for key in ('id', 'skill', 'step', 'check'):
             identifier(row[key])
         _command(row['command'])
@@ -121,7 +158,7 @@ def learning(run):
         if (not _hex(source['run_id'], 32) or
                 any(not _hex(source[k]) for k in ('snapshot', 'command_sha', 'skill_sha'))):
             raise ValueError('invalid procedure source')
-        bounded(source['attempt'], 1, 20)
+        bounded(source['attempt'], 1, 20 + MAX_REFRESHES)
 
 
 def _proof(item, proof, check, revision, *, failure=False):
@@ -131,7 +168,9 @@ def _proof(item, proof, check, revision, *, failure=False):
         if not _hex(proof['head'], 40) or not failure and not isinstance(proof.get('url'), str):
             raise ValueError('invalid PR evidence')
     else:
-        _shape(proof, (*required, 'duration_ms', 'command_sha', 'output_sha'), ('command', 'context', 'failure_signature'))
+        _shape(proof, (*required, 'duration_ms', 'command_sha', 'output_sha'),
+               ('command', 'context', 'failure_signature', *check_quality.FIELDS))
+        check_quality.validate(proof, failure=failure)
         if 'failure_signature' in proof and (not failure or not proof['exit_code'] or not _hex(proof['failure_signature'])):
             raise ValueError('invalid failure signature')
         if (not _hex(proof['command_sha']) or not (_hex(proof['output_sha']) or failure and proof['output_sha'] == '')

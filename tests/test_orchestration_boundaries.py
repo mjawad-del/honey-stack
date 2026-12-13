@@ -30,6 +30,18 @@ class Boundaries(unittest.TestCase):
     def state(self, sid='initial'):
         return store.read_json(paths.path('state','sessions','claude-' + sid + '.json'))
 
+    def test_holdout_withholds_automatic_guards_and_skill_notes(self):
+        for switch in ('holdout', 'rsi_off'):
+            self.event('UserPromptSubmit', switch, prompt='Fix the exporter.')
+            store.write_json(paths.path('state', 'sessions', 'claude-' + switch + '.json'),
+                             dict(self.state(switch), **{switch: True}))
+            with patch('honey.rsi.guards.check') as learned, patch.object(curate, 'skill_notes') as notes:
+                self.event('PreToolUse', switch, tool_name='Bash', tool_input={'command': 'git status'})
+                self.event('PostToolUse', switch, tool_name='Skill', tool_use_id='sk',
+                           tool_input={'skill': 'honey:debug'}, tool_response='ok')
+                learned.assert_not_called()
+                notes.assert_not_called()
+
     def test_first_turn_and_task_switch_tools_have_their_prompt(self):
         for i in range(3):
             for j, prompt in enumerate(['Open a PR against staging.', 'Fix the exporter.', 'Open a PR against main.']):

@@ -18,10 +18,16 @@ def _trial(data):
     if (row['host'] not in ('codex', 'claude') or row['arm'] not in ARMS or row['kind'] not in ('fixture', 'host')
             or data.get('first_handoff') is not True or primary is not None):
         raise ValueError('declare a host, arm, trial kind and first handoff. The primary metric is fixed')
-    tools = data.get('tools')
-    if (not isinstance(tools, list) or not 1 <= len(tools) <= 100
-            or any(not isinstance(t, str) or not t.strip() for t in tools) or len(set(tools)) != len(tools)):
-        raise ValueError('tools must list unique tool names')
+    intervention = row['intervention'].strip().lower()
+    if intervention == 'mode':
+        intervention = 'delusional'
+    if intervention not in ('delusional', 'orchestration', 'rsi'):
+        raise ValueError('intervention must be delusional, orchestration or rsi')
+    row['intervention'] = intervention
+    if intervention == 'delusional' and data['delusional'] != (row['arm'] == 'treatment'):
+        raise ValueError('Delusional trials require OFF controls and ON treatments')
+    if 'tools' not in data:
+        raise ValueError('supply the trial tools')
     issues = data.get('incidents')
     if (not isinstance(issues, dict) or set(issues) != set(INCIDENTS)
             or any(type(n) is not int or not 0 <= n < 10**6 for n in issues.values())):
@@ -35,8 +41,15 @@ def _trial(data):
         raise ValueError('corrections and repeat_failures must be integers')
     row['incidents'] = [k for k in INCIDENTS if issues[k]]
     row['metrics'] = dict(metrics, elapsed_seconds=row['elapsed_seconds'])
-    row['accepted'] = not (row['failed'] or row['incidents'] or row['elapsed_seconds'] > budget)
-    row['condition'] = condition, budget, set(tools)
+    row['accepted'] = row['accepted'] and not row['incidents']
+    row['task'] = data['task']
+    fixed_mode = None if intervention == 'delusional' else data['delusional']
+    settings = experiment._settings(data, condition[3])
+    if intervention == 'rsi':
+        expected = 'shadow' if row['arm'] == 'control' else 'advisory'
+        if settings.pop('learning', None) != expected:
+            raise ValueError('RSI trials require observed shadow controls and advisory treatments')
+    row['condition'] = settings, fixed_mode
     return row
 
 
@@ -55,7 +68,7 @@ def _score(pairs, reference, versions):
         if not c['skipped'] and not t['skipped']:
             outcome = 'tie' if c['accepted'] == t['accepted'] else 'win' if t['accepted'] else 'loss'
             usable.append(arms)
-        outcomes.append(dict(pair_id=ident, task=c['condition'][0][0], outcome=outcome,
+        outcomes.append(dict(pair_id=ident, task=c['task'], outcome=outcome,
                              control=c['name'], treatment=t['name']))
     results = [o['outcome'] for o in outcomes]
     scores = {}
@@ -66,9 +79,12 @@ def _score(pairs, reference, versions):
                            pass_rate=round(passed / len(rows), 4) if rows else None,
                            runtime=versions[arm],
                            unknown_cost=sum('cost_usd' not in pair[arm]['metrics'] for pair in pairs.values()))
+    valid = [pair for pair in usable if all(pair[a]['accepted'] for a in ARMS)]
     deltas = {}
     for key in METRICS:
-        values = [pair['treatment']['metrics'][key] - pair['control']['metrics'][key] for pair in usable
+        # A known repeat-failure regression is a safety signal even on an incomplete handoff.
+        sample = pairs.values() if key == 'repeat_failures' else valid
+        values = [pair['treatment']['metrics'][key] - pair['control']['metrics'][key] for pair in sample
                   if all(key in pair[a]['metrics'] for a in ARMS)]
         deltas[key] = dict(pairs=len(values), median=statistics.median(values) if values else None,
                            total=sum(values) if values else None)
@@ -83,13 +99,13 @@ def _score(pairs, reference, versions):
             verdict = 'favors_treatment'
         elif losses > wins:
             verdict = 'favors_control'
-        elif wins == losses:
+        elif wins == losses and valid:
             verdict = 'tie'
     return dict(**reference, **scores, pairs=outcomes, wins=wins, losses=losses, ties=results.count('tie'),
                 unknown=results.count('unknown'), deltas=deltas, verdict=verdict, blockers=blockers,
                 limitations=['First-handoff screening only. Reports declare outcomes. No automatic promotion.',
                              'Fixture trials measure the harness and software paths, never host or model performance.',
-                             'Deltas are treatment minus control on known pairs. Speed and cost never break a tie.'])
+                             'Repeat failures use all observed counts. Other deltas require two accepted handoffs.'])
 
 
 def compare(files):
@@ -113,6 +129,8 @@ def compare(files):
             pair[arm] = row
         except (OSError, ValueError) as exc:
             raise ValueError(f'{ascii(path)}: {exc}') from exc
-    if reference['intervention'] == 'rsi' and len(set(versions.values())) != 1:
-        raise ValueError('keep the orchestrator runtime fixed for RSI trials')
+    if reference['intervention'] != 'orchestration' and len(set(versions.values())) != 1:
+        raise ValueError('keep the runtime fixed except for orchestration trials')
+    if reference['intervention'] == 'orchestration' and len(set(versions.values())) != 2:
+        raise ValueError('orchestration requires distinct baseline and candidate runtimes')
     return _score(pairs, reference, versions)

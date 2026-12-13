@@ -88,6 +88,9 @@ def deliver(run, a, cwd):
     reason = ''
 
     def confirm_write(repo, branch, head):
+        from honey import run_scope
+        run_scope.require_current(run)
+        run_scope.guard_delivery(run)
         if (repo, branch, head) != (target['repo'], target['branch'], target['head']):
             raise ValueError('unexpected delivery target')
         if run_checks.snapshot(item, cwd) != before or _target(run) != target:
@@ -123,6 +126,30 @@ def deliver(run, a, cwd):
     except (ValueError, OSError, subprocess.SubprocessError) as exc:
         reason = text.redact(str(exc))
     return run_checks.record(cwd, run['run_id'], item, before, proof, reason)
+
+
+def reconcile(run):
+    # The request may have changed after a write. Only inspect the saved target.
+    item = scheduler.step(run, 'deliver')
+    effect = item.get('effect') or {}
+    if (run['state'] not in ('paused', 'active') or effect.get('state') != 'pending'
+            or item['state'] == 'verifying'):
+        raise ValueError('no idle pending delivery to reconcile. Wait for a live check to stop')
+    target = effect['target']
+    if destination(os.getcwd()) != run['delivery']['destination'] or ship.repository() != target['repo']:
+        raise ValueError('restore the original delivery destination before reconciliation')
+    current = ship.open_pr(**{k: target[k] for k in ('repo', 'branch', 'base', 'draft')})
+    if current and current['headRefOid'] == target['head']:
+        if effect['prior'] and current['url'] != effect['prior']['url']:
+            raise ValueError('PR identity changed')
+        state = 'verified'
+    else:
+        state, reason = _inspect(effect, current)
+        if state == 'pending':
+            raise ValueError(reason)
+    effect['state'] = state
+    # No check or permission transfers across scope changes.
+    runbook.save(run, 'reconciled')
 
 
 def confirm(run):

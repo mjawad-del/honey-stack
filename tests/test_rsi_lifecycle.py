@@ -126,7 +126,8 @@ class RuleScopes(Isolated):
         curate.save(rules)
         key = 'codex-beta'
         store.write_json(paths.path('state', 'sessions', key + '.json'), {'brief_ids': [b['id'] for b in rules[:2]]})
-        _, ids, meta = digest.build(key, [dict(e='start', proj='beta'), prompt(1)])
+        rows = [dict(e='start', proj='beta'), dict(e='inject', ids=[b['id'] for b in rules[:2]]), prompt(1)]
+        _, ids, meta = digest.build(key, rows)
         labels = [dict(id=b['id'], label='helpful', evidence=['s1']) for b in rules]
         result = curate.apply_reflection({'bullet_labels': labels}, key, ids, meta)
         self.assertEqual(result['labels'], 1)
@@ -190,7 +191,7 @@ class RuleScopes(Isolated):
         rules = [lesson(), lesson('global', 'shared')]
         curate.save(rules)
         _, ids, meta = digest.build('codex-alpha', [dict(e='start', proj='alpha'), prompt(1)])
-        changes = [candidate('update', b['id'], b['scope']) for b in rules]
+        changes = [dict(candidate('update', b['id'], b['scope']), when=b['when'], then=b['then']) for b in rules]
         self.assertEqual(curate.apply_reflection({'candidates': changes}, 'codex-alpha', ids, meta)['candidates'], 2)
         self.assertTrue(all('codex-alpha' in b['sessions'] for b in curate.load()))
 
