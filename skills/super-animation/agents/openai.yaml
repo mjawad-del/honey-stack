@@ -1,6 +1,6 @@
 interface:
   display_name: "Super Animation"
-  short_description: "Apply MosAIQ styling and motion across 30 UI patterns"
-  default_prompt: "Use $super-animation to upgrade this existing app with the MosAIQ design system and the sales dashboard reel’s motion."
+  short_description: "Revamp UI/UX with a light theme and smooth motion"
+  default_prompt: "Use $super-animation to revamp this UI/UX with the workspace demo’s smooth motion and Light theme by default. Keep the existing workflows intact."
 policy:
   allow_implicit_invocation: false

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 // Pass a launched Playwright browser. A separate page owns the virtual clock.
 export async function checkWorkspaceMotion(browser, url = new URL("../assets/workspace-demo.html", import.meta.url)) {
-  const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, reducedMotion: "no-preference" });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, reducedMotion: "no-preference", colorScheme: "dark" });
   const errors = [];
   page.on("pageerror", error => errors.push(error.message));
   page.setDefaultTimeout(10000);
@@ -10,6 +10,9 @@ export async function checkWorkspaceMotion(browser, url = new URL("../assets/wor
     await page.clock.install();
     await page.clock.pauseAt(new Date(Date.now() + 10000));
     await page.goto(new URL("#overview/summary", url).href);
+    const appearance = () => page.locator("html").getAttribute("data-appearance");
+    assert.equal(await appearance(), "light", "A first visit should use Light even on a dark system");
+    assert(await page.locator('#appearance input[value="light"]').isChecked(), "Light should be selected");
     await page.evaluate(() => document.fonts.ready);
     // Align the first click with the virtual clock's 16 ms frame boundary.
     const phase = await page.evaluate(() => performance.now() % 16);
@@ -48,6 +51,16 @@ export async function checkWorkspaceMotion(browser, url = new URL("../assets/wor
     assert(retained, "Reselecting the active tab replaced the form");
     await click('[popovertarget="facet-pop"]');
     await page.waitForFunction(() => document.querySelector("#facet-pop:popover-open")?.style.left, null, { polling: 30 });
+    const surfaces = await page.locator("#facet-pop").evaluate(panel => {
+      const styles = [getComputedStyle(panel)];
+      if (CSS.supports("appearance: base-select") && CSS.supports("selector(::picker(select))")) {
+        styles.push(getComputedStyle(panel.querySelector("select"), "::picker(select)"));
+      }
+      return styles.map(style => [style.backgroundColor, style.backgroundImage, style.backdropFilter]);
+    });
+    for (const surface of surfaces) {
+      assert.deepEqual(surface, ["rgb(255, 255, 255)", "none", "none"], "Light menus should be solid white");
+    }
     const offset = await page.evaluate(() => {
       const panel = document.querySelector("#facet-pop");
       const trigger = document.querySelector('[popovertarget="facet-pop"]').getBoundingClientRect();
@@ -117,6 +130,13 @@ export async function checkWorkspaceMotion(browser, url = new URL("../assets/wor
       assert(layout.overflow <= 1, "Default page still needs an inner scrollbar on a tall desktop");
     }
     await checkHeight(page);
+    for (const mode of ["dark", "glass", "light"]) {
+      await click(`#appearance input[value="${mode}"]`);
+      assert.equal(await appearance(), mode);
+      await page.reload();
+      assert.equal(await appearance(), mode, "Reload lost an explicit choice");
+      assert(await page.locator(`#appearance input[value="${mode}"]`).isChecked());
+    }
     await page.setContent('<style>body{margin:0}iframe{border:0;width:100vw;height:100vh;display:block}</style><iframe></iframe>');
     await page.locator("iframe").evaluate((element, src) => { element.src = src; }, records);
     const embedded = page.frames()[1];

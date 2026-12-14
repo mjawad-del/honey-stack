@@ -25,16 +25,16 @@
 .sa-menu-track button {position:relative;z-index:1;border-radius:10px}
 .sa-menu-track button:hover,.sa-menu-track button:focus {background:transparent}
 
-/* Opaque base fills also serve as the no-blur fallback. */
+/* The motion hooks work on solid surfaces. Only Glass opts into blur. */
 .sa-glass-surface {
-  --sa-rest-fill:#f6fbf9;
-  color:#102b31;background:var(--sa-rest-fill);
+  --sa-rest-fill:var(--surface,#fff);
+  color:var(--ink,#102b31);background:var(--sa-rest-fill);
   border:1px solid #99b6ad;border-radius:18px;
   box-shadow:inset 0 1px 0 #fff, inset 0 -1px 0 #b9d4c96b,
              0 2px 6px #0b29221a,0 18px 50px #0b29222e;
 }
 @supports ((backdrop-filter:blur(1px)) or (-webkit-backdrop-filter:blur(1px))) {
-  .sa-glass-surface {
+  :where([data-appearance=glass]) .sa-glass-surface {
     background:linear-gradient(135deg,#fffffff7,#f4faf7de 45%,#dcf0e8dc);
     -webkit-backdrop-filter:blur(16px) saturate(1.18);
     backdrop-filter:blur(16px) saturate(1.18);
@@ -75,8 +75,10 @@ dialog.sa-glass-surface.sa-drawer {
   .sa-glass-fields select,.sa-glass-fields select::picker(select) {appearance:base-select}
   .sa-glass-fields select::picker(select) {
     padding:5px;margin-block:4px;border:1px solid #acc5ba;border-radius:13px;
-    color:#102b31;background:linear-gradient(135deg,#fffffff5,#eef8f2f0);
-    backdrop-filter:blur(14px);box-shadow:0 12px 32px #0c332429;
+    color:var(--ink,#102b31);background:var(--surface,#fff);box-shadow:0 12px 32px #0c332429;
+  }
+  :where([data-appearance=glass]) .sa-glass-fields select::picker(select) {
+    background:linear-gradient(135deg,#fffffff5,#eef8f2f0);backdrop-filter:blur(14px);
   }
   .sa-glass-fields select option {border-radius:8px;padding:7px 10px}
   .sa-glass-fields select option:is(:checked,:hover,:focus) {background:#d2ebdf;color:#103e31}
@@ -90,8 +92,8 @@ dialog.sa-glass-surface.sa-drawer {
   }
 }
 @media(prefers-reduced-transparency:reduce) {
-  .sa-glass-surface {background:#f6fbf9;backdrop-filter:none;-webkit-backdrop-filter:none}
-  .sa-glass-fields select::picker(select) {background:#f6fbf9;backdrop-filter:none;-webkit-backdrop-filter:none}
+  .sa-glass-surface {background:var(--sa-rest-fill);backdrop-filter:none;-webkit-backdrop-filter:none}
+  .sa-glass-fields select::picker(select) {background:var(--surface,#fff);backdrop-filter:none;-webkit-backdrop-filter:none}
 }
 @media(forced-colors:active) {
   .sa-liquid-indicator {display:none}
