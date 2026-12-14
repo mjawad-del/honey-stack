@@ -10,6 +10,12 @@ Successful main CI automatically versions and publishes releases. Manual release
 
 ## [Unreleased]
 
+## [2.6.0] - 2026-12-14
+
+### Changed
+- Merge pull request #123 from umararshad4/imp/super-animation-default-light-theme
+- feat(super-animation): default revamps to a light theme
+
 ## [2.5.1] - 2026-12-14
 
 ### Fixed
@@ -441,7 +447,8 @@ Six production-engineering skills, each with current (2026) reference files, dec
   - `/rsi coach`, `/rsi bootstrap`, the upstream radar, a golden suite and holdout sessions
 - `honey install | uninstall | doctor | sync`: dry-run first, recorded in a manifest, fully reversible.
 
-[Unreleased]: https://github.com/umararshad4/honey-stack/compare/v2.5.1...HEAD
+[Unreleased]: https://github.com/umararshad4/honey-stack/compare/v2.6.0...HEAD
+[2.6.0]: https://github.com/umararshad4/honey-stack/compare/v2.5.1...v2.6.0
 [2.5.1]: https://github.com/umararshad4/honey-stack/compare/v2.5.0...v2.5.1
 [2.5.0]: https://github.com/umararshad4/honey-stack/compare/v2.4.1...v2.5.0
 [2.4.1]: https://github.com/umararshad4/honey-stack/compare/v2.4.0...v2.4.1
