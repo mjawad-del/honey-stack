@@ -10,6 +10,8 @@ Successful main CI automatically versions and publishes releases. Manual release
 
 ## [Unreleased]
 
+## [2.5.1] - 2026-12-14
+
 ### Fixed
 - Codex no longer rejects Honey's response after context compaction. Honey restores the current task's constraints once on the next supported prompt or tool result and skips the reminder if the task changed.
 
@@ -439,7 +441,8 @@ Six production-engineering skills, each with current (2026) reference files, dec
   - `/rsi coach`, `/rsi bootstrap`, the upstream radar, a golden suite and holdout sessions
 - `honey install | uninstall | doctor | sync`: dry-run first, recorded in a manifest, fully reversible.
 
-[Unreleased]: https://github.com/umararshad4/honey-stack/compare/v2.5.0...HEAD
+[Unreleased]: https://github.com/umararshad4/honey-stack/compare/v2.5.1...HEAD
+[2.5.1]: https://github.com/umararshad4/honey-stack/compare/v2.5.0...v2.5.1
 [2.5.0]: https://github.com/umararshad4/honey-stack/compare/v2.4.1...v2.5.0
 [2.4.1]: https://github.com/umararshad4/honey-stack/compare/v2.4.0...v2.4.1
 [2.4.0]: https://github.com/umararshad4/honey-stack/compare/v2.3.0...v2.4.0
