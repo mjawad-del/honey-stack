@@ -1,6 +1,6 @@
 // May run synchronously in the document head. Storage is optional in previews.
 export function restoreAppearance(key, root = document.documentElement) {
-  let mode = "glass";
+  let mode = "light";
   try {
     const saved = localStorage.getItem(key);
     if (["light", "dark", "glass"].includes(saved)) mode = saved;

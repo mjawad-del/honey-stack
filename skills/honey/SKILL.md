@@ -57,7 +57,7 @@ Bugs merge onto the flow at `debug`, which hands its fix to `verify`.
 | A skill misfired or a lesson should stick; improve honey-stack itself | `rsi` |
 | Design, build, fix or review web UI, including accessibility, responsive layouts, design systems, gestures, UI library choice, Vercel AI SDK UI or `aiforui.dev/skills` work | `frontend` for current Vercel and Google web.dev guidance and the `references/aiforui/` guides, alongside the task’s primary skill |
 | Mocked product UI illustrations or animated cursor demos | `stageshow` |
-| Retrofit an existing app with elastic navigation and Liquid Glass components | `super-animation` |
+| Super Animation requested for “revamp this” or a specific interaction | `super-animation` for smooth motion and a light theme by default |
 | Application animation, choreography, motion audit, or dropped frames | `frontend` (`references/aiforui/`); `review` or `perf` for their respective checks |
 | Drive the real app to find bugs before users do | `qa` |
 | Auth, sessions, secrets, payments, user data, webhooks | `security` |
