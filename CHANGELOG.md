@@ -10,6 +10,9 @@ Successful main CI automatically versions and publishes releases. Manual release
 
 ## [Unreleased]
 
+### Fixed
+- Codex no longer rejects Honey's response after context compaction. Honey restores the current task's constraints once on the next supported prompt or tool result and skips the reminder if the task changed.
+
 ## [2.5.0] - 2026-12-13
 
 ### Added

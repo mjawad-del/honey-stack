@@ -131,6 +131,8 @@ class AutomaticWorkflow(unittest.TestCase):
         (self.home / 'config.json').write_text('{"automation":{"enabled":false}}')
         self.save_task(request='Fix the parser. Preserve the public API.')
         self.assertEqual(self.state()['task']['constraints'], [])
+        self.event('PostCompact')
+        self.assertNotIn('compact_pending', self.state())
         self.assertFalse((self.home / 'state/workflows').exists())
         (self.home / 'config.json').write_text('{}')
         self.event('UserPromptSubmit', prompt='honey off')
@@ -317,11 +319,38 @@ class AutomaticWorkflow(unittest.TestCase):
         self.assertEqual(self.state()['automation']['comparisons'], [])
         self.assertTrue(self.state()['automation']['reports_limited'])
 
-    def test_post_compact_alone_restates_constraints_without_requiring_session_start(self):
+    def test_codex_compact_is_silent_then_restates_current_task_once(self):
         self.event('UserPromptSubmit', prompt='Fix the parser. Preserve the public API.')
-        context = self.event('PostCompact')
+        self.assertEqual(hook('codex', dict(session_id='source', cwd=str(self.project),
+                                            hook_event_name='PostCompact')), {})
+        context = self.event('UserPromptSubmit', prompt='Continue.')
         self.assertIn('Preserve the public API.', context)
         self.assertIn('verification', context)
+        self.assertNotIn('Context was compacted', self.event('UserPromptSubmit', prompt='Continue.'))
+
+    def test_codex_automatic_compact_can_resume_at_tool_result(self):
+        self.event('UserPromptSubmit', prompt='Fix the parser. Preserve the public API.')
+        self.event('PostCompact')
+        context = self.event('PostToolUse', tool_name='Bash', tool_input={'command': 'pwd'})
+        self.assertIn('Preserve the public API.', context)
+        self.assertNotIn('Context was compacted', self.event('UserPromptSubmit', prompt='Continue.'))
+
+    def test_codex_compact_never_injects_replaced_task(self):
+        self.event('UserPromptSubmit', prompt='Fix the parser. Preserve the public API.')
+        self.event('PostCompact')
+        context = self.event('UserPromptSubmit', prompt='Fix the unrelated renderer.')
+        self.assertNotIn('Context was compacted', context)
+        self.assertNotIn('Preserve the public API.', context)
+
+    def test_compact_session_start_consumes_codex_reminder(self):
+        self.event('UserPromptSubmit', prompt='Fix the parser. Preserve the public API.')
+        self.event('PostCompact')
+        self.assertIn('Preserve the public API.', self.event('SessionStart', source='compact'))
+        self.assertNotIn('Context was compacted', self.event('UserPromptSubmit', prompt='Continue.'))
+
+    def test_claude_compact_still_restates_constraints_immediately(self):
+        self.event('UserPromptSubmit', agent='claude', prompt='Fix the parser. Preserve the public API.')
+        self.assertIn('Preserve the public API.', self.event('PostCompact', agent='claude'))
 
     def test_failed_destination_write_does_not_consume_the_recoverable_source(self):
         from honey import dispatch

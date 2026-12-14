@@ -88,6 +88,7 @@ def session_start(ctx) -> dict:
         ctx.dirty = True
     body = modes.render(ctx.agent, ctx.state)
     if src == "compact":
+        ctx.state.pop("compact_pending", None)
         body = modes.COMPACT_PREFIX + body
         from honey import recall
         restated = recall.block(ctx.state, intent.ledger(ctx.state))
@@ -246,6 +247,9 @@ def user_prompt(ctx) -> dict:
         from honey import recall
         recall.note_prompt(ctx.state, prompt)
         automated = automatic.on_prompt(ctx, prompt)
+        restated = _pending_compact(ctx)
+        if restated:
+            out.append(restated)
         if automated:
             out.append(automated)
         from honey import runbook
@@ -420,6 +424,10 @@ def post_tool(ctx) -> dict:
             notes = curate.skill_notes(ti.get("skill", ""))
             if notes:
                 out = hookio.context("PostToolUse", notes)
+        if not out:
+            restated = _pending_compact(ctx)
+            if restated:
+                out = hookio.context("PostToolUse", restated)
     return out
 
 
@@ -464,6 +472,18 @@ def session_end(ctx) -> dict:
     return {}
 
 
+def _pending_compact(ctx) -> str:
+    """Deliver once on a context-capable event, using the current scope."""
+    if "compact_pending" not in ctx.state:
+        return ""
+    ctx.dirty = True
+    if ctx.state.pop("compact_pending") != (ctx.state.get("task") or {}).get("id"):
+        return ""
+    from honey import automatic
+    recalled = automatic.compact(ctx)
+    return modes.COMPACT_PREFIX + recalled if recalled else ""
+
+
 def passive(ctx) -> dict:
     if not ctx.sub:
         _init_state(ctx)
@@ -489,6 +509,13 @@ def passive(ctx) -> dict:
             automatic.save(ctx)
             if ctx.event == 'PostCompact':
                 recalled = automatic.compact(ctx)
+                # Codex rejects hookSpecificOutput on this stateless event.
+                # Keep just an identity, never a second copy of the old task.
+                if ctx.agent == 'codex':
+                    ctx.state.pop("compact_pending", None)
+                    if recalled:
+                        ctx.state["compact_pending"] = (ctx.state.get("task") or {}).get("id")
+                    return {}
                 if recalled:
                     return hookio.context(ctx.event, modes.COMPACT_PREFIX + recalled)
     return {}
