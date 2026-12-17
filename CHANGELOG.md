@@ -10,6 +10,9 @@ Successful main CI automatically versions and publishes releases. Manual release
 
 ## [Unreleased]
 
+### Added
+- `catwalk` draws one code flow as an interactive node graph, checked against the source it shows.
+
 ## [2.6.0] - 2026-12-14
 
 ### Changed

@@ -1,0 +1,340 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Catwalk</title>
+<style>
+:root{--bg:#17181c;--dot:#292b32;--node:#22252c;--code:#121317;--line:#383c46;--text:#eceef2;--dim:#a2a8b4;--hot:#ffc857;--exec:#f4f5f7;
+ font:13px/1.45 ui-sans-serif,system-ui,-apple-system,"Segoe UI",sans-serif;color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;height:100%;overflow:hidden;background:var(--bg);color:var(--text)}
+body{display:grid;grid-template:auto 1fr/1fr min(400px,40vw)}
+header{grid-column:1/-1;display:flex;gap:10px;align-items:center;padding:10px 16px;border-bottom:1px solid var(--line)}
+h1{font-size:15px;margin:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0;flex:1}
+button,input{font:inherit;color:inherit;background:var(--node);border:1px solid var(--line);border-radius:7px;padding:6px 11px;min-height:32px}
+button{cursor:pointer}button:hover{border-color:#6b7180}button:disabled{opacity:.45;cursor:default}
+input{width:170px}
+#play{background:var(--hot);border-color:var(--hot);color:#231a02;font-weight:650;min-width:74px}
+.seg{display:flex}.seg button{border-radius:0;margin-left:-1px}.seg button:first-child{border-radius:7px 0 0 7px}.seg button:last-child{border-radius:0 7px 7px 0}
+.seg button[aria-pressed=true]{background:#454b59}
+:focus-visible{outline:2px solid var(--hot);outline-offset:2px}
+svg.ic{width:16px;height:16px;fill:none;stroke:currentColor;stroke-width:1.7;stroke-linecap:round;stroke-linejoin:round;flex:none}
+
+#view{position:relative;overflow:hidden;cursor:grab;touch-action:none;background-image:radial-gradient(var(--dot) 1.2px,transparent 1.2px)}
+#view.pan{cursor:grabbing}
+#world{position:absolute;left:0;top:0;transform-origin:0 0}
+#world.glide{transition:transform .45s cubic-bezier(.22,.8,.2,1)}
+#wires{position:absolute;left:0;top:0;overflow:visible;width:1px;height:1px;pointer-events:none}
+#wires path{fill:none;stroke-width:calc(2px*var(--w,1));transition:opacity .15s}
+#wires path.x{stroke:var(--exec);stroke-width:calc(2.6px*var(--w,1));opacity:.75}
+#wires path.via{stroke-dasharray:8 6}
+#wires path.off{opacity:.12}
+#wires path.hot{stroke:var(--hot);stroke-width:calc(4px*var(--w,1));opacity:1}
+#wires text{fill:var(--text);font-size:12px;text-anchor:middle;paint-order:stroke;stroke:var(--bg);stroke-width:5px}
+#spark{fill:#fff;filter:drop-shadow(0 0 7px var(--hot)) drop-shadow(0 0 16px var(--hot));visibility:hidden}
+.near #wires path:not(.near):not(.hot){opacity:.12}
+
+.frame{position:absolute;border:1px solid var(--line);border-radius:14px;background:#ffffff07}
+.name{position:absolute;pointer-events:none;font:600 15px/1.45 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;white-space:nowrap}
+.node,.sheet{position:absolute;background:var(--node);border-radius:9px;box-shadow:0 0 0 1px #000,0 6px 16px #0007;user-select:none;-webkit-user-select:none;transition:opacity .2s,box-shadow .2s}
+.node{cursor:pointer}
+.node:hover{box-shadow:0 0 0 1.5px #8b92a1,0 8px 22px #0009}
+.node.trail{box-shadow:0 0 0 2px var(--hot),0 6px 16px #0007}
+.node.on{box-shadow:0 0 0 3px var(--hot),0 0 44px #ffc85759}
+.node.fade,.sheet.fade{opacity:.17}
+.top{height:42px;border-radius:9px 9px 0 0;padding:4px 10px;background:linear-gradient(100deg,var(--k),color-mix(in srgb,var(--k) 62%,#17181c));color:#fff;display:flex;gap:9px;align-items:center}
+.top div{min-width:0}
+.top small{display:block;font-size:10px;line-height:14px;opacity:.88}
+.top b{display:block;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.pin{position:absolute;height:24px;line-height:24px;max-width:49%;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-size:12px}
+.pin.i{left:20px}.pin.o{right:20px;text-align:right}
+.port{position:absolute;width:10px;height:10px;border-radius:50%;background:var(--c)}
+.port.x{border-radius:0;background:var(--exec);clip-path:polygon(0 0,50% 0,100% 50%,50% 100%,0 100%)}
+.port.i{left:6px}.port.o{right:6px}
+.tap{position:absolute;right:0;height:24px;width:50%;border-radius:5px 0 0 5px;cursor:pointer}
+.tap:hover{background:#ffffff1c}
+.on .tap{background:#ffc85726}.on .tap:hover{background:#ffc85752}
+.ask .on .tap{animation:ask 1.1s ease-in-out infinite alternate}
+@keyframes ask{to{background:#ffc85766}}
+.sheet .top{background:#31353f}.sheet{cursor:default}
+.code{position:absolute;left:0;width:300%;transform:scale(.33333);transform-origin:0 0;border-top:3px solid var(--line);padding:10px 0;background:var(--code);border-radius:0 0 26px 26px;
+ font:12px/18px ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;tab-size:4}
+.code div{white-space:pre;overflow:hidden;text-overflow:ellipsis;padding-right:10px}
+.code i,pre i{display:inline-block;width:5ch;margin-right:12px;color:#7f8694;text-align:right;font-style:normal;user-select:none}
+.code .m,pre .m{background:#ffc8571f}
+.sheet .code div:not(.step) span,.sheet .code div:not(.step){color:#7f8694}
+.sheet .code .step{cursor:pointer}.sheet .code .step:hover{background:#ffffff14}.sheet .code .here{background:#ffc85730}
+.tk{color:#c79bff}.ts{color:#a5d98b}.tc{color:#8b93a3}.tn{color:#f0a978}.tf{color:#7cc0ff}
+
+.far .name{font-size:calc(14px/max(var(--z),.2));transform:translate(-16px,calc(-100% - 14px));background:var(--bg);padding:0 .5em 0 0}
+.far .pin,.far .port,.far .tap,.far .top small,.far .node .code,.far .sheet .top{visibility:hidden}
+.far .node{background:var(--k);overflow:hidden}
+.far .node .top{height:100%;padding:14px;align-items:flex-start;background:none}
+.far .node .top b{font-size:27px;line-height:31px;white-space:normal}
+.far .node.long .top{padding:10px 12px}.far .node.long .top b{font-size:21px;line-height:23px}
+.far .node .ic{display:none}
+.dist .node .top{align-items:center;justify-content:center}.dist .node .top div{display:none}
+.dist .node .ic{display:block;width:64px;height:64px}
+
+#mini{position:absolute;left:14px;bottom:14px;border:1px solid var(--line);border-radius:9px;background:#17181ce6;cursor:pointer;touch-action:none;transition:opacity .2s}
+#mini.hide{opacity:0;pointer-events:none}
+
+aside{border-left:1px solid var(--line);padding:18px 16px;overflow:auto}
+aside h2{font-size:17px;line-height:1.3;margin:0 0 4px;overflow-wrap:anywhere;text-wrap:balance}
+aside h3{font-size:13px;margin:22px 0 8px}
+aside p{margin:0 0 12px;max-width:62ch}
+aside a{color:#8ec5ff;overflow-wrap:anywhere}
+.dim{color:var(--dim)}
+kbd{font:11px ui-monospace,Menlo,Consolas,monospace;border:1px solid var(--line);border-bottom-width:2px;border-radius:4px;padding:1px 5px;color:var(--text)}
+.go{display:grid;gap:6px;margin:12px 0}
+.go button{display:flex;gap:9px;align-items:center;text-align:left;padding:8px 10px}
+.go button>span{flex:1;min-width:0}
+.go em{font-style:normal;color:var(--hot);font-weight:600}
+.go .chip,.keys .chip{display:grid;place-items:center;width:24px;height:24px;border-radius:6px;background:var(--k);color:#fff;flex:none}
+.keys{display:flex;flex-wrap:wrap;gap:6px}
+.keys button{display:flex;gap:7px;align-items:center;padding:4px 9px 4px 5px}
+.keys button[aria-pressed=true]{border-color:var(--hot)}
+pre{margin:12px 0;padding:10px 0;background:var(--code);border:1px solid var(--line);border-radius:8px;overflow:auto;font:12px/1.55 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;tab-size:4}
+pre div{padding-right:12px;width:max-content;min-width:100%}
+@media(max-width:820px){body{grid-template:auto 1fr 42vh/minmax(0,1fr)}aside{border-left:0;border-top:1px solid var(--line)}header{flex-wrap:wrap}h1{flex-basis:100%}#mini{display:none}input{flex:1;width:0;min-width:110px}}
+@media(prefers-reduced-motion:reduce){*,#world.glide{transition:none!important;animation:none!important}}
+</style>
+<header>
+ <h1 id="title"></h1>
+ <input id="find" type="search" placeholder="Find a step" aria-label="Find a step">
+ <button id="back">Back</button><button id="play">Play</button>
+ <span class="seg" role="group" aria-label="Zoom"><button id="out" aria-label="Zoom out">−</button><button id="map">Map</button><button id="steps">Steps</button><button id="code">Code</button><button id="in" aria-label="Zoom in">+</button></span>
+</header>
+<main id="view" aria-label="Node graph"><div id="world"><svg id="wires" aria-hidden="true"></svg></div><canvas id="mini" aria-hidden="true"></canvas></main>
+<aside id="panel" aria-live="polite"></aside>
+<script type="application/json" id="graph">__GRAPH__</script>
+<script>
+const G=JSON.parse(document.getElementById('graph').textContent),$=id=>document.getElementById(id);
+const KIND={ // colour, icon path (16px grid)
+ event:['#b5373d','M9 1.5 3.5 9H8l-1 5.5L12.5 7H8z'],call:['#2b63ad','M5.5 3 2 8l3.5 5M10.5 3 14 8l-3.5 5'],
+ branch:['#626a7a','M2 8h4l4-4.5h4M6 8l4 4.5h4'],loop:['#626a7a','M13.5 8a5.5 5.5 0 1 1-1.7-4M12 1.5V4.2H9.3'],
+ query:['#7b4bb5','M2.5 4c0-3 11-3 11 0v8c0 3-11 3-11 0zM2.5 4c0 3 11 3 11 0M2.5 8c0 3 11 3 11 0'],
+ external:['#a8591d','M5 12.5a3.3 3.3 0 0 1 0-6.5 4 4 0 0 1 7.6 1A2.8 2.8 0 0 1 12 12.500z'],
+ queue:['#0f7a80','M8 4.500V8l2.500 1.500M8 1.800a6.200 6.200 0 1 0 .1 0z'],value:['#3a7d40','M3 5.500h10M3 10.500h10'],
+ return:['#4a515f','M13.500 3v4.500h-10M6.500 4 3 7.500 6.500 11'],error:['#93264a','M8 5v4M8 11.500v.1M8 1.500 15 14H1z']};
+const N=new Map(G.nodes.map(n=>[n.id,n])),world=$('world'),svg=$('wires'),view=$('view'),panel=$('panel'),calm=matchMedia('(prefers-reduced-motion:reduce)');
+const el=(tag,cls,text)=>{const e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e};
+const sv=(tag,at={})=>{const e=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const k in at)e.setAttribute(k,at[k]);return e};
+const icon=kind=>{const s=sv('svg',{class:'ic',viewBox:'0 0 16 16','aria-hidden':'true'});s.append(sv('path',{d:KIND[kind][1]}));return s};
+const chip=kind=>{const c=el('span','chip');c.style.setProperty('--k',KIND[kind][0]);c.append(icon(kind));return c};
+// One stable colour per data type, so matching pins look alike.
+const tint=t=>{if(!t)return '#9aa3b2';let h=0;for(const c of t)h=(h*31+c.charCodeAt(0))%360;return `hsl(${h} 65% 68%)`};
+const exits=n=>G.edges.filter(w=>w.exec&&w.a===n.id);
+let cam={x:0,y:0,k:1},trail=[],playing=false,turn=0,kindFilter=null;
+
+/* ---------- source listings ---------- */
+const WORDS=new Set(('if elif else for while do return raise throw try except catch finally with as import from export default def class function fn func async await yield new in not and or is None True False null undefined true false '+
+ 'const let var public private protected static void switch case break continue pass lambda match struct interface type enum end unless then self this cls super').split(' '));
+// Good enough colouring for any language; state carries a triple-quoted string across lines.
+function paint(row,line,src,state){
+ const hash=/\.(py|rb|sh|ya?ml|toml|pl|r|ex|exs)$/i.test(src),re=/("""|''')|(\/\/.*|\/\*.*?(?:\*\/|$)|#.*)|("(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`(?:\\.|[^`\\])*`)|\b(\d[\w.]*)\b|([A-Za-z_$][\w$]*)(?=(\s*\()?)/g;
+ const put=(c,t)=>t&&row.append(c?el('span',c,t):document.createTextNode(t));let at=0,m;
+ if(state.q){const end=line.indexOf(state.q);if(end<0)return put('ts',line||' ');at=end+3;put('ts',line.slice(0,at));state.q=''}
+ for(re.lastIndex=at;m=re.exec(line);at=re.lastIndex){
+  if(m[2]&&m[2][0]===(hash?'/':'#')){put('',line.slice(at,m.index+1));re.lastIndex=m.index+1;continue}
+  put('',line.slice(at,m.index));
+  if(m[1]){const end=line.indexOf(m[1],m.index+3);if(end<0){state.q=m[1];return put('ts',line.slice(m.index))}re.lastIndex=end+3;put('ts',line.slice(m.index,end+3))}
+  else put(m[2]?'tc':m[3]?'ts':m[4]?'tn':WORDS.has(m[5])?'tk':m[6]?'tf':'',m[0]);
+ }
+ put('',line.slice(at)||(line?'':' '));
+}
+function listing(box,o,cls){const cut=Math.min(...o.code.filter(l=>l.trim()).map(l=>l.match(/^[ \t]*/)[0].length),99),state={q:''};
+ o.code.forEach((l,i)=>{const d=el('div',cls(i));d.append(el('i','',o.line+i));paint(d,l.slice(cut),o.src,state);box.append(d)});return box}
+const matched=n=>{const t=n.code.join('\n'),a=t.slice(0,t.indexOf(n.match)).split('\n').length-1,b=a+n.match.split('\n').length;return i=>n.code.length>1&&i>=a&&i<b?'m':''};
+// Source is drawn small on the canvas; zooming in is what makes it readable.
+const small=(o,top,cls)=>{const box=listing(el('div','code'),o,cls);box.style.top=top+'px';return box};
+
+/* ---------- build the graph ---------- */
+const frames=[...G.groups,{id:null}].map(g=>({g,nodes:G.nodes.filter(n=>n.group===g.id)})).filter(f=>f.nodes.length);
+for(const f of frames)if(f.g.id!==null){f.el=el('div','frame');f.name=el('b','name',f.g.title);world.prepend(f.el);world.append(f.name)}
+const pinY=(n,side,name)=>n.y+G.head+G.row*(n[side].findIndex(p=>p.name===name)+.5);
+for(const n of G.nodes){
+ const e=n.el=el('div','node'),top=el('div','top'),text=el('div');e.style.width=n.w+'px';e.style.height=n.h+'px';e.style.setProperty('--k',KIND[n.kind][0]);
+ e.tabIndex=0;e.setAttribute('role','button');e.setAttribute('aria-label',n.kind+': '+n.title);e.title=n.note||n.title;
+ text.append(el('small','',n.kind),el('b','',n.title));top.append(icon(n.kind),text);e.append(top);
+ for(const side of ['in','out'])n[side].forEach((p,i)=>{
+  const s=side==='in'?' i':' o',y=G.head+G.row*i,port=el('span','port'+s+(p.exec?' x':''));
+  if(side==='out'&&p.exec&&G.edges.some(w=>w.a===n.id&&w.ap===p.name)){const tap=el('span','tap');tap.style.top=y+'px';tap.dataset.out=p.name;tap.title='Follow this wire';e.append(tap)}
+  port.style.top=y+7+'px';port.style.pointerEvents='none';port.style.setProperty('--c',tint(p.type));e.append(port);
+  // Plain exec pins need no label; the arrow says it.
+  if(!p.exec||!['exec','then'].includes(p.name)){const t=el('span','pin'+s,p.name);t.style.top=y+'px';t.style.pointerEvents=p.exec?'none':'';t.title=p.type?p.name+': '+p.type:p.name;e.append(t)}
+ });
+ if(n.code.length)e.append(small(n,G.head+G.row*Math.max(n.in.length,n.out.length,1)+6,matched(n)));
+ e.onkeydown=v=>{if(v.key==='Enter'||v.key===' '){v.preventDefault();v.stopPropagation();pause();visit(n.id)}};
+ e.onpointerenter=()=>{if(drag)return;world.classList.add('near');for(const w of G.edges)w.el.classList.toggle('near',w.a===n.id||w.b===n.id)};
+ e.onpointerleave=()=>world.classList.remove('near');
+ world.append(e);
+}
+// The whole function. Lines owned by a step are bright and clickable; dim lines are not in the graph.
+for(const g of G.groups)if(g.code.length&&g.w){
+ const own=g.code.map((_,i)=>G.nodes.filter(n=>n.group===g.id&&n.src===g.src&&g.line+i>=n.line&&g.line+i<n.line+n.code.length).sort((a,b)=>a.code.length-b.code.length)[0]);
+ const e=g.el=el('div','sheet'),top=el('div','top'),text=el('div');text.append(el('small','',g.src+':'+g.line),el('b','',g.title));top.append(text);
+ const box=small(g,G.head,i=>own[i]?'step':'');own.forEach((n,i)=>{if(n)box.children[i].dataset.node=n.id});
+ e.append(top,box);Object.assign(e.style,{left:g.x+'px',top:g.y+'px',width:g.w+'px',height:g.h+'px'});world.append(e);
+}
+G.edges.forEach(w=>{
+ w.el=sv('path',{class:(w.exec?'x':'')+(w.via?' via':'')});
+ if(!w.exec)w.el.style.stroke=tint(N.get(w.a).out.find(p=>p.name===w.ap).type);
+ svg.append(w.el);if(w.via){w.label=sv('text');w.label.textContent=w.via;svg.append(w.label)}
+});
+const spark=sv('circle',{id:'spark',r:7});svg.append(spark);
+const all=[...G.nodes,...G.groups.filter(g=>g.el)];
+
+/* ---------- geometry ---------- */
+function bounds(list){const x=Math.min(...list.map(n=>n.x)),y=Math.min(...list.map(n=>n.y));
+ return{x,y,w:Math.max(...list.map(n=>n.x+n.w))-x,h:Math.max(...list.map(n=>n.y+n.h))-y}}
+const extent=f=>bounds([...f.nodes,...(f.g.el?[f.g]:[])]);
+// Right-angled path through the points, with rounded corners.
+function pipe(p){let d='M'+p[0];
+ for(let i=1;i<p.length-1;i++){const [a,b,c]=[p[i-1],p[i],p[i+1]],l=Math.hypot(a[0]-b[0],a[1]-b[1]),m=Math.hypot(c[0]-b[0],c[1]-b[1]),r=Math.min(14,l/2,m/2);if(!r)continue;
+  d+=` L${b[0]+(a[0]-b[0])*r/l},${b[1]+(a[1]-b[1])*r/l} Q${b} ${b[0]+(c[0]-b[0])*r/m},${b[1]+(c[1]-b[1])*r/m}`}
+ return d+' L'+p.at(-1)}
+function route(w,lane){
+ const a=N.get(w.a),b=N.get(w.b),s=[a.x+a.w-4,pinY(a,'out',w.ap)],t=[b.x+4,pinY(b,'in',w.bp)],off=lane%5*9,right=s[0]+20+off,left=t[0]-18-off/3;
+ if(a.group!==b.group){ // another function: travel in the empty strip above its frame
+  const y=extent(frames.find(f=>f.g.id===b.group)).y-50-off;return{d:pipe([s,[right,s[1]],[right,y],[left,y],[left,t[1]],t]),m:[(right+left)/2,y-6]}}
+ if(t[0]<s[0]){ // a loop closing: run underneath the steps in between
+  const lo=Math.min(a.x,b.x),hi=Math.max(a.x+a.w,b.x+b.w),y=Math.max(...G.nodes.filter(n=>n.group===a.group&&n.x<hi&&n.x+n.w>lo).map(n=>n.y+n.h))+14+off/2;
+  return{d:pipe([s,[right,s[1]],[right,y],[left,y],[left,t[1]],t]),m:[(right+left)/2,y-6]}}
+ const p=[s,...(w.moved?[]:w.points),t];let d='M'+s;
+ for(let i=1;i<p.length;i++){const [x,y]=p[i-1],[u,v]=p[i],c=Math.max(30,(u-x)/2);d+=` C${x+c},${y} ${u-c},${v} ${u},${v}`}
+ const i=p.length>>1;return{d,m:[(p[i-1][0]+p[i][0])/2,(p[i-1][1]+p[i][1])/2-6]};
+}
+function draw(){
+ for(const n of G.nodes){n.el.style.left=n.x+'px';n.el.style.top=n.y+'px'}
+ let lane=0;for(const w of G.edges){const a=N.get(w.a),b=N.get(w.b),r=route(w,a.group!==b.group||b.x<a.x?lane++:0);w.el.setAttribute('d',r.d);if(w.label){w.label.setAttribute('x',r.m[0]);w.label.setAttribute('y',r.m[1])}}
+ for(const f of frames)if(f.el){const b=extent(f);Object.assign(f.el.style,{left:b.x-20+'px',top:b.y-38+'px',width:b.w+40+'px',height:b.h+72+'px'});Object.assign(f.name.style,{left:b.x-4+'px',top:b.y-29+'px'})}
+}
+
+/* ---------- camera ---------- */
+function move(glide){const k=cam.k,c=world.classList;c.toggle('glide',!!glide);c.toggle('far',k<.5);c.toggle('dist',k<.3);world.style.setProperty('--z',k);world.style.setProperty('--w',Math.max(1,.5/k));
+ $('map').setAttribute('aria-pressed',k<.5);$('steps').setAttribute('aria-pressed',k>=.5&&k<2);$('code').setAttribute('aria-pressed',k>=2);
+ world.style.transform=`translate(${cam.x}px,${cam.y}px) scale(${k})`;
+ const g=24*k*Math.max(1,2**Math.ceil(Math.log2(.6/k)));view.style.backgroundSize=g+'px '+g+'px';view.style.backgroundPosition=cam.x+'px '+cam.y+'px';mini()}
+// Zoom to k around a screen point (default: the middle).
+function zoom(k,x=view.clientWidth/2,y=view.clientHeight/2,glide=true){k=Math.max(.08,Math.min(5,k));
+ cam.x=x-(x-cam.x)*k/cam.k;cam.y=y-(y-cam.y)*k/cam.k;cam.k=k;move(glide)}
+// Centre a box at zoom k, keeping its top-left corner in view when it doesn't fit.
+function focus(o,k){cam.k=k;const w=view.clientWidth,h=view.clientHeight;
+ cam.x=Math.max((w-o.w*k)/2,24)-o.x*k;cam.y=Math.max((h-o.h*k)/2,24)-o.y*k;move(true)}
+function fit(list,max){const b=bounds(list),w=view.clientWidth,h=view.clientHeight;focus(b,Math.max(.08,Math.min(max,(w-90)/b.w,(h-130)/b.h)))}
+function reveal(n){const x=n.x*cam.k+cam.x,y=n.y*cam.k+cam.y;if(x<20||y<20||x+n.w*cam.k>view.clientWidth-20||y+n.h*cam.k>view.clientHeight-20)focus(n,cam.k)}
+// Code level: the whole function when there is one, scrolled to this step; otherwise the step itself.
+function read(n){const g=G.groups.find(g=>g.id===n.group&&g.el);focus(g||n,3);
+ if(g&&g.h*3>view.clientHeight){cam.y=Math.min(24-g.y*3,view.clientHeight/3-(g.y+G.head+(n.line-g.line)*6)*3);move(true)}}
+
+const pen=$('mini').getContext('2d'),home=bounds(all),MW=210,ms=Math.min(MW/(home.w+200),150/(home.h+200)),MH=(home.h+200)*ms,dpr=devicePixelRatio||1;
+Object.assign($('mini').style,{width:MW+'px',height:MH+'px'});$('mini').width=MW*dpr;$('mini').height=MH*dpr;
+function mini(){const seen=home.x*cam.k+cam.x>=0&&home.y*cam.k+cam.y>=0&&(home.x+home.w)*cam.k+cam.x<=view.clientWidth&&(home.y+home.h)*cam.k+cam.y<=view.clientHeight;
+ // Only useful between the two extremes: not when everything is visible, not over code being read.
+ $('mini').classList.toggle('hide',seen||cam.k>=2);const X=x=>(x-home.x+100)*ms,Y=y=>(y-home.y+100)*ms;pen.setTransform(dpr,0,0,dpr,0,0);pen.clearRect(0,0,MW,MH);
+ const ids=new Set(trail.map(t=>t.id));
+ for(const o of all){pen.globalAlpha=o.el.classList.contains('fade')?.2:1;pen.fillStyle=ids.has(o.id)?'#ffc857':o.kind?KIND[o.kind][0]:'#2d3038';pen.fillRect(X(o.x),Y(o.y),o.w*ms,Math.max(2,o.h*ms))}
+ pen.globalAlpha=1;pen.strokeStyle='#eceef2';pen.strokeRect(X(-cam.x/cam.k),Y(-cam.y/cam.k),view.clientWidth/cam.k*ms,view.clientHeight/cam.k*ms)}
+const jump=v=>{if(!v.buttons)return;v.stopPropagation();const r=$('mini').getBoundingClientRect();
+ cam.x=view.clientWidth/2-((v.clientX-r.left)/ms+home.x-100)*cam.k;cam.y=view.clientHeight/2-((v.clientY-r.top)/ms+home.y-100)*cam.k;move()};
+$('mini').onpointerdown=v=>{$('mini').setPointerCapture(v.pointerId);jump(v)};$('mini').onpointermove=jump;
+
+/* ---------- walking the flow ---------- */
+// Where can execution go next? After a callee returns, that is the caller's "then".
+function options(){const here=trail.at(-1);if(!here)return[];const n=N.get(here.id),out=exits(n);if(out.length||n.kind==='error')return out;
+ const used=new Set(trail.map(t=>t.wire));
+ for(let i=trail.length-1;i>0;i--){const w=trail[i].wire;if(w?.ap==='into'){const back=G.edges.find(e=>e.a===w.a&&e.ap==='then'&&!used.has(e));if(back)return[back]}}
+ return[]}
+function visit(id,wire){turn++;spark.style.visibility='hidden';trail=wire?[...trail,{id,wire}]:[{id}];clearFade();show();if(!playing)reveal(N.get(id))}
+const wait=ms=>new Promise(r=>setTimeout(r,ms));
+async function follow(w){
+ const mine=++turn,n=N.get(w.b);w.el.classList.add('hot');world.classList.remove('ask');
+ if(playing)focus(n,Math.max(cam.k,.8));else reveal(n);
+ if(!calm.matches){const len=w.el.getTotalLength(),time=Math.min(1100,380+len*.35),t0=performance.now();spark.style.visibility='visible';
+  for(let t=0;t<1;){t=Math.min(1,(performance.now()-t0)/time);const p=w.el.getPointAtLength(len*(t<.5?2*t*t:1-2*(1-t)**2));spark.setAttribute('cx',p.x);spark.setAttribute('cy',p.y);await new Promise(requestAnimationFrame);if(mine!==turn)return}
+ }
+ visit(w.b,w);if(playing)run();
+}
+async function run(){const next=options();world.classList.toggle('ask',next.length>1);
+ if(!next.length)return pause();if(next.length>1)return;
+ const mine=turn;await wait(650);if(playing&&mine===turn)follow(next[0])}
+function play(){if(playing)return pause();playing=true;$('play').textContent='Pause';
+ if(!trail.length||!options().length)visit(G.nodes.find(n=>n.kind==='event').id);focus(N.get(trail.at(-1).id),Math.max(cam.k,.8));run()}
+function pause(){playing=false;world.classList.remove('ask');$('play').textContent='Play'}
+function back(){pause();turn++;spark.style.visibility='hidden';trail.pop();clearFade();show();if(trail.length)reveal(N.get(trail.at(-1).id))}
+// Shortest route from an entry point to one ending.
+function pathTo(id){const from=new Map(),queue=G.nodes.filter(n=>n.kind==='event').map(n=>n.id);queue.forEach(i=>from.set(i,null));
+ for(const at of queue){if(at===id)break;for(const w of exits(N.get(at)))if(!from.has(w.b)){from.set(w.b,w);queue.push(w.b)}}
+ const path=[];for(let at=id;;){const w=from.get(at);path.unshift(w?{id:at,wire:w}:{id:at});if(!w)return path;at=w.a}}
+function ending(id){pause();turn++;trail=pathTo(id);const ids=new Set(trail.map(t=>t.id));fade(n=>ids.has(n.id));show();fit(all.filter(o=>ids.has(o.id)||!o.kind&&trail.some(t=>N.get(t.id).group===o.id)),1)}
+
+function fade(keep){for(const w of G.edges)w.el.classList.toggle('off',!keep(N.get(w.a))||!keep(N.get(w.b)));for(const n of G.nodes)n.el.classList.toggle('fade',!keep(n));for(const g of G.groups)g.el?.classList.toggle('fade',!G.nodes.some(n=>n.group===g.id&&keep(n)))}
+function clearFade(){kindFilter=null;for(const o of all)o.el.classList.remove('fade');for(const w of G.edges)w.el.classList.remove('off')}
+
+/* ---------- side panel ---------- */
+function choices(list){const go=el('div','go');for(const [kind,lead,text,run] of list){const b=el('button'),s=el('span');if(lead)s.append(el('em','',lead),' ');s.append(text);b.append(chip(kind),s);b.onclick=run;go.append(b)}return go}
+function overview(){
+ const ends=G.nodes.filter(n=>n.kind!=='value'&&!exits(n).length),kinds=Object.keys(KIND).filter(k=>G.nodes.some(n=>n.kind===k)),keys=el('div','keys');
+ for(const k of kinds){const b=el('button');b.append(chip(k),`${k} ${G.nodes.filter(n=>n.kind===k).length}`);b.setAttribute('aria-pressed',kindFilter===k);
+  b.onclick=()=>{const on=kindFilter!==k;clearFade();if(on){kindFilter=k;fade(n=>n.kind===k)}show();mini()};keys.append(b)}
+ const hint=el('p','dim');hint.append(el('kbd','','Space'),' play  ',el('kbd','','→'),' next  ',el('kbd','','←'),' back  ',el('kbd','','+'),' ',el('kbd','','−'),' zoom  ',el('kbd','','0'),' map');hint.style.wordSpacing='2px';
+ panel.append(el('h2','',G.title),el('p','',G.summary),el('h3','',ends.length===1?'How it ends':`${ends.length} ways it ends`),
+  choices(ends.map(n=>[n.kind,'',n.title,()=>ending(n.id)])),el('h3','','Kinds of step'),keys,el('h3','','Getting around'),
+  el('p','dim','White arrows are execution order; coloured dots are data. Scroll to zoom: out for the map, in to read the code. Double-click a step to open its code.'),hint)}
+function show(){
+ const here=trail.at(-1),ids=new Set(trail.map(t=>t.id)),hot=new Set(trail.map(t=>t.wire));
+ for(const n of G.nodes){n.el.classList.toggle('on',n.id===here?.id);n.el.classList.toggle('trail',ids.has(n.id))}
+ for(const w of G.edges)w.el.classList.toggle('hot',hot.has(w));
+ for(const d of world.querySelectorAll('.sheet [data-node]'))d.classList.toggle('here',d.dataset.node===here?.id);
+ $('back').disabled=!here;panel.replaceChildren();panel.scrollTop=0;mini();
+ if(!here)return overview();
+ const n=N.get(here.id),next=options();
+ panel.append(el('h2','',n.title),el('p','dim',n.kind+(trail.length>1?', step '+trail.length:'')));
+ if(n.note)panel.append(el('p','',n.note));
+ if(next.length)panel.append(choices(next.map(w=>[N.get(w.b).kind,w.a!==n.id?'back to caller':w.ap==='then'?'':w.ap,N.get(w.b).title+(w.via?` (${w.via})`:''),()=>follow(w)])));
+ else if(n.kind!=='value')panel.append(el('p','dim','The path ends here.'));
+ for(const [side,name] of [['in','Takes '],['out','Gives ']]){const d=n[side].filter(p=>!p.exec);
+  if(d.length)panel.append(el('p','',name+d.map(p=>p.type?`${p.name} (${p.type})`:p.name).join(', ')))}
+ if(n.src){const a=el('a','',n.src+':'+n.line);a.href='vscode://file'+encodeURI((G.root.startsWith('/')?'':'/')+G.root.replace(/\\/g,'/')+'/'+n.src)+':'+n.line;a.title='Open in VS Code';
+  const pre=listing(el('pre'),n,matched(n));pre.tabIndex=0;panel.append(a,pre)}
+}
+
+/* ---------- controls ---------- */
+const current=()=>N.get(trail.at(-1)?.id)||G.nodes.find(n=>n.kind==='event');
+$('play').onclick=play;$('back').onclick=back;$('in').onclick=()=>zoom(cam.k*1.4);$('out').onclick=()=>zoom(cam.k/1.4);
+$('map').onclick=()=>fit(all,.49);$('steps').onclick=()=>focus(current(),1);$('code').onclick=()=>read(current());
+view.ondblclick=v=>{const n=G.nodes.find(n=>n.el===v.target.closest('.node'));if(n&&!v.target.closest('.tap'))focus(n,3)};
+$('find').oninput=v=>{const q=v.target.value.trim().toLowerCase();if(!q){clearFade();return mini()}
+ const hit=n=>(n.title+' '+n.src+' '+n.note+' '+n.match).toLowerCase().includes(q),found=G.nodes.filter(hit);fade(hit);if(found.length)fit(found,1);mini()};
+$('find').onkeydown=v=>{if(v.key==='Enter'){const n=v.target.value.trim()&&G.nodes.find(n=>!n.el.classList.contains('fade'));if(n){pause();visit(n.id);v.target.value='';focus(n,1)}}};
+addEventListener('keydown',v=>{const t=v.target;if(t.tagName==='INPUT'||v.metaKey||v.ctrlKey||v.altKey)return;const k=v.key;
+ if(k==='+'||k==='=')zoom(cam.k*1.4);else if(k==='-')zoom(cam.k/1.4);else if(k==='0')fit(all,.49);
+ else if(k==='Escape'){pause();turn++;trail=[];clearFade();show()}
+ else if(k==='ArrowLeft'&&t.tagName!=='PRE'){if(trail.length)back()}
+ else if(k==='ArrowRight'&&t.tagName!=='PRE'){const next=options();if(!trail.length)visit(current().id);else if(next.length===1)follow(next[0]);else panel.querySelector('.go button')?.focus()}
+ else if(k===' '&&t.tagName!=='BUTTON'){v.preventDefault();play()}});
+
+let drag;
+view.onpointerdown=v=>{if(v.button)return;const hit=v.target.closest('.node');
+ drag={x:v.clientX,y:v.clientY,step:v.target.closest('[data-node]')?.dataset.node,out:v.target.closest('.tap')?.dataset.out,sheet:v.target.closest('.sheet'),n:hit&&G.nodes.find(n=>n.el===hit),moved:false};view.setPointerCapture(v.pointerId)};
+view.onpointermove=v=>{if(!drag)return;const dx=v.clientX-drag.x,dy=v.clientY-drag.y;
+ if(!drag.moved&&Math.hypot(dx,dy)<4)return;drag.moved=true;drag.x=v.clientX;drag.y=v.clientY;
+ if(drag.n){drag.n.x+=dx/cam.k;drag.n.y+=dy/cam.k;for(const w of G.edges)if(w.a===drag.n.id||w.b===drag.n.id)w.moved=true;draw();mini()}
+ else{cam.x+=dx;cam.y+=dy;view.classList.add('pan');move()}};
+view.onpointerup=()=>{const d=drag;drag=null;view.classList.remove('pan');if(!d||d.moved)return;
+ if(d.out){const w=G.edges.find(w=>w.a===d.n.id&&w.ap===d.out);if(trail.at(-1)?.id!==d.n.id){pause();visit(d.n.id)}return follow(w)}
+ if(d.n||d.step){pause();visit(d.n?d.n.id:d.step);d.n?.el.focus({preventScroll:true})}
+ else if(!d.sheet){pause();turn++;trail=[];clearFade();show()}};
+view.onpointercancel=()=>{drag=null;view.classList.remove('pan')};
+view.addEventListener('wheel',v=>{v.preventDefault();const r=view.getBoundingClientRect();zoom(cam.k*Math.exp(-v.deltaY*(v.ctrlKey?.01:.0015)),v.clientX-r.left,v.clientY-r.top,false)},{passive:false});
+// The browser scrolls a focused step into view on its own; undo that and move the camera instead.
+view.addEventListener('scroll',()=>{view.scrollLeft=view.scrollTop=0});
+world.addEventListener('focusin',v=>{const n=G.nodes.find(n=>n.el===v.target);if(n&&!drag)reveal(n)});
+addEventListener('resize',mini);
+document.title=G.title;$('title').textContent=G.title;draw();show();
+// Titles that don't fit their card on the map get the smaller size.
+world.classList.add('far');for(const n of G.nodes)n.el.classList.toggle('long',n.el.querySelector('b').offsetHeight>n.h-24);
+fit(all,.49);
+</script>
+</html>

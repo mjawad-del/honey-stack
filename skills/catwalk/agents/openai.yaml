@@ -1,0 +1,5 @@
+interface:
+  display_name: "catwalk"
+  short_description: "See code as a node graph you can step through"
+policy:
+  allow_implicit_invocation: false
