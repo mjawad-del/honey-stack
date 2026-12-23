@@ -1,6 +1,6 @@
 # 🍯 honey-stack
 
-**An always-on workflow layer for Claude Code and Codex that learns from every session.**
+**Always-on workflow layer for Claude Code and Codex that learns from every session.**
 
 [![ci](https://github.com/umararshad4/honey-stack/actions/workflows/ci.yml/badge.svg)](https://github.com/umararshad4/honey-stack/actions/workflows/ci.yml)
 [![release](https://img.shields.io/github/v/release/umararshad4/honey-stack)](https://github.com/umararshad4/honey-stack/releases)
